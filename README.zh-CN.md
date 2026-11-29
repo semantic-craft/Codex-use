@@ -200,6 +200,23 @@ python3 skills/codex-use/scripts/drive.py worktree remove --repo /path/to/repo -
 python3 -m unittest discover -s tests -v
 ```
 
+## 社区相关参考项目
+
+如果你也在探索用 Google Antigravity（或其他 MCP 宿主）调度本机 OpenAI Codex 的不同路线，以下社区开源项目与方法文代表了各自的取舍，可供对照参考：
+
+| 项目 / 方法文 | 路线与核心特点简介 |
+| --- | --- |
+| [lbc9168/antigravity-codex-worker](https://github.com/lbc9168/antigravity-codex-worker) | 纯 Antigravity Skill 加 Shell/PowerShell 脚本，把任务单经 `stdin` 喂给同工作区 `codex exec`，由主代理看 `git diff` 验收并限制最多 2 轮 `resume`，无 MCP 依赖。 |
+| [Lyl101010/antigravity-codex-monitor](https://github.com/Lyl101010/antigravity-codex-monitor) | Antigravity 原生 MCP App 右侧监控栏，基于本地文件指纹每 0.8s 流式展示 `codex exec` 命令、语法高亮 Diff 与 Token/缓存统计，配套 `--worktree` 派单脚本。 |
+| [19zbhy/antigravity-codex](https://github.com/19zbhy/antigravity-codex) | 按需 `/codex` 插件配状态 Sidecar，只读查询 `state_5.sqlite` 实现 1 轮点选卡片与桌面老会话续接，遇桌面写锁弹窗选择关应用或 `fork`，内置 `--adversarial` 对抗式审查。 |
+| [yoli-mi/agy-codex-bridge](https://github.com/yoli-mi/agy-codex-bridge) | 零依赖 Node.js stdio MCP 服务，支持 `/codex 6.2sol xh` 等大小写不敏感模型/思考强度简写、仅筛最新一代 GPT 且按使用习惯排序的快捷菜单，以及自然中文转译。 |
+| [Koala973/antigravity-lead-codex](https://github.com/Koala973/antigravity-lead-codex) | 基于 Node.js `node:sqlite` 的侧栏控制台 MCP App（展示 5 小时/每周额度环、内联 Diff 与像素猫），配套可选隔离 worktree Python 调度器（`dispatch.py`）与受限 Computer Use 回验桥。 |
+| [Kiraliang954321/antigravity-codex-subagent](https://github.com/Kiraliang954321/antigravity-codex-subagent) | 基于官方 `@openai/codex app-server --stdio` JSON-RPC v2 的有状态 MCP 插件，支持持久 `sessionKey` 会话、温池保活、运行中 `steer`、上下文 `compact` 及 `~/.codex/config.toml` 配置面板。 |
+| [ballShell/codex-bridge](https://github.com/ballShell/codex-bridge) | Antigravity 2.0 前店后厂双模型插件（`codex_plan` / `codex_run` / `codex_review`），带 6 态像素龙监控 Sidecar、~80% 软时间预算提示加硬超时强杀、静默看门狗与既有脏文件快照。 |
+| [JLA97/codex-bridge](https://github.com/JLA97/codex-bridge) | 零依赖 JSON-RPC 2.0 MCP 客户端，直连本机 `codex app-server`，支持免锁只读 `Codex.app` 历史线程、`fork`/`resume`、双向审批回调与原生 `review/start` 审查。 |
+| [dailg-g/ACB](https://github.com/dailg-g/ACB) | 零依赖 Node.js MCP 插件，在同工作区派发 `codex exec` / `resume`，提供 `owned_paths` 目录前缀写锁、总并发与重任务串行上限，以及 Windows 商店版 `codex.exe` 自动定位。 |
+| [JimmyLiao：用 Google Antigravity 打造跨模型協作的工作流](https://memo.jimmyliao.net/p/google-antigravity) | 早期完整方法文，采用轻量全局 `SKILL.md` 搭配非阻塞 `invoke_subagent` 与 `codex exec`，借助 Antigravity Reactive Wakeup 零轮询回收结果并关注 5h/每周额度瓶颈。 |
+
 ## 开源协议
 
 基于 [MIT License](LICENSE) 发布。
