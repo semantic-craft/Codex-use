@@ -37,7 +37,7 @@ import uuid
 WorkerId = Literal["codex", "dsh"]
 RunMode = Literal["scout", "ship", "review"]
 WriteMode = Literal["scout", "ship"]
-CodexEffort = Literal["low", "medium", "high", "xhigh"]
+CodexEffort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
 DshPermissionMode = Literal["read-only", "workspace-write", "danger-full-access"]
 ApprovalPolicy = Literal["ask", "never"]
 ThreadResolutionKind = Literal[
@@ -93,10 +93,10 @@ USER_INPUT_REQUEST_METHODS: frozenset[str] = frozenset(
     }
 )
 
-CODEX_ALLOWED_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh"})
-CODEX_FORBIDDEN_EFFORTS: frozenset[str] = frozenset({"ultra", "ultrafast"})
-CODEX_ALLOWED_SERVICE_TIERS: frozenset[str] = frozenset({"priority", "ultrafast"})
-CODEX_FORBIDDEN_SERVICE_TIERS: frozenset[str] = frozenset({"ultra"})
+CODEX_ALLOWED_EFFORTS: frozenset[str] = frozenset(
+    {"low", "medium", "high", "xhigh", "max", "ultra"}
+)
+CODEX_ALLOWED_SERVICE_TIERS: frozenset[str] = frozenset({"priority", "ultrafast", "ultra"})
 CODEX_MODEL_SHORTHANDS: dict[str, str] = {
     "6.2sol": "gpt-6.2-sol",
     "62sol": "gpt-6.2-sol",
@@ -119,6 +119,7 @@ CODEX_EFFORT_SHORTHANDS: dict[str, str] = {
     "x": "xhigh",
     "xh": "xhigh",
     "xhi": "xhigh",
+    "mx": "max",
     "u": "ultra",
     "ul": "ultra",
     "ult": "ultra",
@@ -782,11 +783,10 @@ def _normalize_codex_effort(effort: str) -> str:
 
 def _validate_codex_effort(effort: str) -> CodexEffort:
     normalized = _normalize_codex_effort(effort)
-    if normalized in CODEX_FORBIDDEN_EFFORTS or normalized not in CODEX_ALLOWED_EFFORTS:
+    if normalized not in CODEX_ALLOWED_EFFORTS:
         raise ValidationError(
             f"Unsupported Codex reasoning effort {effort!r}. "
-            f"Allowed values: {', '.join(sorted(CODEX_ALLOWED_EFFORTS))}. "
-            "'ultra' and 'ultrafast' are explicitly forbidden."
+            f"Allowed values: {', '.join(sorted(CODEX_ALLOWED_EFFORTS))}."
         )
     return normalized  # type: ignore[return-value]
 
@@ -795,11 +795,10 @@ def _validate_codex_service_tier(service_tier: str | None) -> str | None:
     if service_tier is None:
         return None
     normalized = service_tier.strip().lower()
-    if normalized in CODEX_FORBIDDEN_SERVICE_TIERS or normalized not in CODEX_ALLOWED_SERVICE_TIERS:
+    if normalized not in CODEX_ALLOWED_SERVICE_TIERS:
         raise ValidationError(
             f"Unsupported Codex service tier {service_tier!r}. "
-            f"Allowed values: {', '.join(sorted(CODEX_ALLOWED_SERVICE_TIERS))}. "
-            "'ultra' is explicitly forbidden."
+            f"Allowed values: {', '.join(sorted(CODEX_ALLOWED_SERVICE_TIERS))}."
         )
     return normalized
 
@@ -1278,7 +1277,7 @@ class DshAdapter:
                 'dsh --profile headless does not support --ultrafast (service_tier="ultrafast"). '
                 "Remove --ultrafast or use --worker codex."
             )
-        if req.service_tier:
+        if req.service_tier is not None:
             raise ValidationError(
                 f"dsh --profile headless does not support service_tier={req.service_tier!r}. "
                 "Use --worker codex."
@@ -1325,7 +1324,7 @@ class DshAdapter:
                 'dsh --profile headless does not support --ultrafast (service_tier="ultrafast"). '
                 "Remove --ultrafast or use --worker codex."
             )
-        if req.service_tier:
+        if req.service_tier is not None:
             raise ValidationError(
                 f"dsh --profile headless does not support service_tier={req.service_tier!r}. "
                 "Use --worker codex."
@@ -4392,7 +4391,7 @@ def _run_codex_via_daemon(
     _validate_positive_timeout(args.timeout, "--timeout")
     idle_timeout = _validate_positive_timeout(args.idle_timeout, "--idle-timeout")
     effort = _validate_codex_effort(args.effort or "medium")
-    service_tier = _resolve_requested_service_tier(args.fast, args.ultrafast)
+    service_tier = _resolve_requested_service_tier(args.fast, args.ultrafast, args.service_tier)
     normalized_model = _normalize_codex_model(args.model)
     _maybe_exclude_local_prompt_dir(resolved_cwd, args.prompt_file)
     log_path = _prepare_log_path(
@@ -4568,6 +4567,7 @@ def _handle_run(args: argparse.Namespace) -> int:
         model=args.model,
         fast=args.fast,
         ultrafast=args.ultrafast,
+        service_tier=args.service_tier,
         with_mcp=args.with_mcp,
         permission_mode=args.permission_mode,
         approval_policy=args.approval_policy,
@@ -4632,6 +4632,7 @@ def _handle_resume(args: argparse.Namespace) -> int:
         model=args.model,
         fast=args.fast,
         ultrafast=args.ultrafast,
+        service_tier=args.service_tier,
         with_mcp=args.with_mcp,
         permission_mode=args.permission_mode,
         approval_policy=args.approval_policy,
@@ -4871,7 +4872,7 @@ def _handle_attach(args: argparse.Namespace) -> int:
         )
     _validate_positive_timeout(args.timeout, "--timeout")
     idle_timeout = _validate_positive_timeout(args.idle_timeout, "--idle-timeout")
-    service_tier = _resolve_requested_service_tier(args.fast, args.ultrafast)
+    service_tier = _resolve_requested_service_tier(args.fast, args.ultrafast, args.service_tier)
     if args.cwd is None and not args.session:
         raise ValidationError("Provide --cwd <dir> or --session <thread_id>.")
     if args.session is not None and not args.session.strip():
@@ -5163,6 +5164,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--model")
     p_run.add_argument("--fast", action="store_true")
     p_run.add_argument("--ultrafast", action="store_true")
+    p_run.add_argument("--service-tier")
     p_run.add_argument("--with-mcp", action="store_true")
     p_run.add_argument("--daemon", action="store_true")
     p_run.add_argument("--no-auto-daemon", action="store_true")
@@ -5196,6 +5198,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--model")
     p_res.add_argument("--fast", action="store_true")
     p_res.add_argument("--ultrafast", action="store_true")
+    p_res.add_argument("--service-tier")
     p_res.add_argument("--with-mcp", action="store_true")
     p_res.add_argument("--timeout", type=float, default=DEFAULT_ATTACH_TIMEOUT)
     p_res.add_argument("--idle-timeout", type=float, default=None)
@@ -5267,6 +5270,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_att.add_argument("--model")
     p_att.add_argument("--fast", action="store_true")
     p_att.add_argument("--ultrafast", action="store_true")
+    p_att.add_argument("--service-tier")
     p_att.add_argument("--schema")
     p_att.add_argument("--output-last-message")
     p_att.add_argument("--image", action="append")

@@ -142,12 +142,44 @@ class CodexAdapterTests(unittest.TestCase):
         )
         self.assertNotIn("mcp_servers={}", with_mcp_cmd)
 
-    def test_rejects_ultra_and_unknown_effort_before_spawn(self) -> None:
-        for forbidden_val in ("ultra", "ultrafast", "ULTRAFAST", "turbo", "u", "ul", "ult"):
+    def test_accepts_max_and_ultra_and_rejects_unknown_effort_and_tier(self) -> None:
+        for raw_eff, expected in (
+            ("max", "max"),
+            ("mx", "max"),
+            ("ultra", "ultra"),
+            ("u", "ultra"),
+            ("ul", "ultra"),
+            ("ult", "ultra"),
+        ):
+            run_cmd = self.adapter.build_run_cmd(
+                drive.RunRequest(
+                    worker="codex",
+                    mode="scout",
+                    cwd=Path("/tmp"),
+                    effort=raw_eff,
+                    service_tier="ultra",
+                )
+            )
+            self.assertIn(f'model_reasoning_effort="{expected}"', run_cmd)
+            self.assertIn('service_tier="ultra"', run_cmd)
+            res_cmd = self.adapter.build_resume_cmd(
+                drive.ResumeRequest(
+                    worker="codex",
+                    session_id="thread-1",
+                    mode="ship",
+                    cwd=Path("/tmp"),
+                    effort=raw_eff,
+                    service_tier="ultra",
+                )
+            )
+            self.assertIn(f'model_reasoning_effort="{expected}"', res_cmd)
+            self.assertIn('service_tier="ultra"', res_cmd)
+
+        for unknown_val in ("ultrafast", "ULTRAFAST", "turbo"):
             with self.assertRaises(drive.ValidationError):
                 self.adapter.build_run_cmd(
                     drive.RunRequest(
-                        worker="codex", mode="scout", cwd=Path("/tmp"), effort=forbidden_val
+                        worker="codex", mode="scout", cwd=Path("/tmp"), effort=unknown_val
                     )
                 )
             with self.assertRaises(drive.ValidationError):
@@ -157,17 +189,24 @@ class CodexAdapterTests(unittest.TestCase):
                         session_id="thread-1",
                         mode="ship",
                         cwd=Path("/tmp"),
-                        effort=forbidden_val,
+                        effort=unknown_val,
                     )
                 )
-        for bad_tier in ("ultra", "ULTRA", "turbo"):
+        for bad_tier in ("turbo", ""):
             with self.assertRaises(drive.ValidationError):
                 drive._validate_codex_service_tier(bad_tier)
         self.assertEqual(drive._validate_codex_service_tier("priority"), "priority")
         self.assertEqual(drive._validate_codex_service_tier("ultrafast"), "ultrafast")
+        self.assertEqual(drive._validate_codex_service_tier("ultra"), "ultra")
+        self.assertEqual(drive._validate_codex_service_tier("ULTRA"), "ultra")
+
+        with self.assertRaises(drive.ValidationError):
+            drive._resolve_requested_service_tier(fast=True, service_tier="ultra")
+        with self.assertRaises(drive.ValidationError):
+            drive._resolve_requested_service_tier(ultrafast=True, service_tier="ultra")
 
         with tempfile.TemporaryDirectory() as td:
-            for bad_effort in ("ultra", "ultrafast"):
+            for bad_effort in ("ultrafast", "turbo"):
                 for sub_args in (
                     [
                         "run",
@@ -175,6 +214,19 @@ class CodexAdapterTests(unittest.TestCase):
                         "codex",
                         "--mode",
                         "scout",
+                        "--cwd",
+                        td,
+                        "--effort",
+                        bad_effort,
+                        "--prompt",
+                        "inspect repo",
+                    ],
+                    [
+                        "resume",
+                        "--worker",
+                        "codex",
+                        "--session",
+                        "thread-1",
                         "--cwd",
                         td,
                         "--effort",
@@ -197,6 +249,118 @@ class CodexAdapterTests(unittest.TestCase):
                     payload = json.loads(proc.stdout)
                     self.assertEqual(payload["error"], "invalid_arguments")
                     self.assertIn(bad_effort, payload["message"].lower())
+
+            for sub_args in (
+                [
+                    "run",
+                    "--worker",
+                    "codex",
+                    "--mode",
+                    "scout",
+                    "--cwd",
+                    td,
+                    "--service-tier",
+                    "turbo",
+                    "--prompt",
+                    "inspect repo",
+                ],
+                [
+                    "resume",
+                    "--worker",
+                    "codex",
+                    "--session",
+                    "thread-1",
+                    "--cwd",
+                    td,
+                    "--service-tier",
+                    "turbo",
+                    "--prompt",
+                    "inspect repo",
+                ],
+                [
+                    "attach",
+                    "--cwd",
+                    td,
+                    "--service-tier",
+                    "turbo",
+                    "--prompt",
+                    "inspect repo",
+                ],
+            ):
+                proc = _run_drive(sub_args)
+                self.assertEqual(proc.returncode, drive.EXIT_INVALID_ARGS)
+                payload = json.loads(proc.stdout)
+                self.assertEqual(payload["error"], "invalid_arguments")
+                self.assertIn("turbo", payload["message"].lower())
+
+            fake_bin = Path(td) / "bin"
+            fake_bin.mkdir()
+            recorded_argv = Path(td) / "codex_argv.jsonl"
+            fake_codex = fake_bin / "codex"
+            fake_codex.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "sys.stdin.read()\n"
+                f"open({str(recorded_argv)!r}, 'a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                'print(json.dumps({"type": "thread.started", "thread_id": "thread-cli-tier"}))\n'
+                'print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}))\n'
+                'print(json.dumps({"type": "turn.completed"}))\n',
+                encoding="utf-8",
+            )
+            fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR)
+            env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+            run_proc = _run_drive(
+                [
+                    "run",
+                    "--worker",
+                    "codex",
+                    "--mode",
+                    "scout",
+                    "--cwd",
+                    td,
+                    "--effort",
+                    "mx",
+                    "--service-tier",
+                    "ultra",
+                    "--prompt",
+                    "check",
+                ],
+                env=env,
+            )
+            self.assertEqual(run_proc.returncode, drive.EXIT_OK, run_proc.stdout + run_proc.stderr)
+            res_proc = _run_drive(
+                [
+                    "resume",
+                    "--worker",
+                    "codex",
+                    "--session",
+                    "thread-cli-tier",
+                    "--mode",
+                    "scout",
+                    "--cwd",
+                    td,
+                    "--effort",
+                    "ult",
+                    "--service-tier",
+                    "ultra",
+                    "--prompt",
+                    "continue",
+                ],
+                env=env,
+            )
+            self.assertEqual(res_proc.returncode, drive.EXIT_OK, res_proc.stdout + res_proc.stderr)
+
+            calls = [
+                json.loads(line)
+                for line in recorded_argv.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(calls), 2)
+            self.assertIn('model_reasoning_effort="max"', calls[0])
+            self.assertIn('service_tier="ultra"', calls[0])
+            self.assertIn('model_reasoning_effort="ultra"', calls[1])
+            self.assertIn('service_tier="ultra"', calls[1])
 
     def test_build_resume_cmd_never_passes_sandbox_or_cd(self) -> None:
         cmd = self.adapter.build_resume_cmd(
@@ -3766,6 +3930,14 @@ class StandaloneDesktopVisibilityAndWatchdogTests(unittest.TestCase):
             ("xh", "xhigh"),
             ("xhi", "xhigh"),
             ("XH", "xhigh"),
+            ("mx", "max"),
+            ("max", "max"),
+            ("MAX", "max"),
+            ("u", "ultra"),
+            ("ul", "ultra"),
+            ("ult", "ultra"),
+            ("ultra", "ultra"),
+            ("ULTRA", "ultra"),
         ):
             self.assertEqual(drive._validate_codex_effort(raw_eff), expected)
 
@@ -3778,9 +3950,19 @@ class StandaloneDesktopVisibilityAndWatchdogTests(unittest.TestCase):
                 drive.RunRequest(worker="dsh", mode="scout", cwd=cwd, ultrafast=True)
             )
         with self.assertRaises(drive.ValidationError):
+            dsh.build_run_cmd(
+                drive.RunRequest(worker="dsh", mode="scout", cwd=cwd, service_tier="ultra")
+            )
+        with self.assertRaises(drive.ValidationError):
             dsh.build_resume_cmd(
                 drive.ResumeRequest(
                     worker="dsh", session_id="s-1", mode="ship", cwd=cwd, ultrafast=True
+                )
+            )
+        with self.assertRaises(drive.ValidationError):
+            dsh.build_resume_cmd(
+                drive.ResumeRequest(
+                    worker="dsh", session_id="s-1", mode="ship", cwd=cwd, service_tier="ultra"
                 )
             )
 
@@ -3789,9 +3971,14 @@ class StandaloneDesktopVisibilityAndWatchdogTests(unittest.TestCase):
                 ["run", "--worker", "codex", "--mode", "scout", "--fast", "--ultrafast", "--cwd", td, "--prompt", "x"],
                 ["resume", "--worker", "codex", "--session", "t1", "--fast", "--ultrafast", "--cwd", td, "--prompt", "x"],
                 ["attach", "--cwd", td, "--fast", "--ultrafast", "--prompt", "x"],
+                ["run", "--worker", "codex", "--mode", "scout", "--fast", "--service-tier", "ultra", "--cwd", td, "--prompt", "x"],
+                ["resume", "--worker", "codex", "--session", "t1", "--ultrafast", "--service-tier", "ultra", "--cwd", td, "--prompt", "x"],
+                ["attach", "--cwd", td, "--fast", "--service-tier", "ultra", "--prompt", "x"],
                 ["run", "--worker", "dsh", "--mode", "scout", "--ultrafast", "--cwd", td, "--prompt", "x"],
                 ["resume", "--worker", "dsh", "--session", "s1", "--ultrafast", "--cwd", td, "--prompt", "x"],
-                ["run", "--worker", "codex", "--mode", "scout", "--effort", "ult", "--cwd", td, "--prompt", "x"],
+                ["run", "--worker", "dsh", "--mode", "scout", "--service-tier", "ultra", "--cwd", td, "--prompt", "x"],
+                ["resume", "--worker", "dsh", "--session", "s1", "--service-tier", "ultra", "--cwd", td, "--prompt", "x"],
+                ["run", "--worker", "codex", "--mode", "scout", "--effort", "turbo", "--cwd", td, "--prompt", "x"],
                 ["run", "--worker", "codex", "--mode", "scout", "--archive", "--cwd", td, "--prompt", "x"],
                 ["run", "--worker", "codex", "--mode", "scout", "--daemon", "--archive", "--keep-loaded", "--cwd", td, "--prompt", "x"],
             ):
@@ -3943,6 +4130,54 @@ class StandaloneDesktopVisibilityAndWatchdogTests(unittest.TestCase):
                     srv.started_thread_params[1]["config"],
                     {"model_reasoning_effort": "low"},
                 )
+
+                run_ultra = _run_drive(
+                    [
+                        "run",
+                        "--worker",
+                        "codex",
+                        "--daemon",
+                        "--service-tier",
+                        "ultra",
+                        "--effort",
+                        "u",
+                        "--mode",
+                        "scout",
+                        "--cwd",
+                        str(wt_one),
+                        "--prompt",
+                        "Scout with ultra effort and tier.",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(run_ultra.returncode, drive.EXIT_OK, run_ultra.stdout + run_ultra.stderr)
+                self.assertEqual(srv.started_thread_params[2]["serviceTier"], "ultra")
+                self.assertEqual(
+                    srv.started_thread_params[2]["config"],
+                    {"model_reasoning_effort": "ultra", "mcp_servers": {}},
+                )
+                self.assertEqual(dispatched_turns[2]["serviceTier"], "ultra")
+                self.assertEqual(dispatched_turns[2]["effort"], "ultra")
+
+                att_ultra = _run_drive(
+                    [
+                        "attach",
+                        "--session",
+                        t1,
+                        "--service-tier",
+                        "ultra",
+                        "--effort",
+                        "mx",
+                        "--mode",
+                        "ship",
+                        "--prompt",
+                        "Follow up with max effort and ultra tier.",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(att_ultra.returncode, drive.EXIT_OK, att_ultra.stdout + att_ultra.stderr)
+                self.assertEqual(dispatched_turns[3]["serviceTier"], "ultra")
+                self.assertEqual(dispatched_turns[3]["effort"], "max")
             finally:
                 srv.close()
 

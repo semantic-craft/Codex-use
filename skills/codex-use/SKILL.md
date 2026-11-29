@@ -7,7 +7,7 @@ description: Drive headless coding workers (Codex CLI, DeepSeek Harness), dispat
 
 Delegate `scout`, `ship`, or `review` slices to headless CLIs (`codex`, `dsh`), warm Layer A daemon threads (`run --daemon`, `attach --create`), or live `codex` TUIs via [`scripts/drive.py`](scripts/drive.py).
 
-- **`codex-use`:** local `scout`/`ship`/`review` slices with worktree + diff gates, Desktop-visible `run --daemon`, `--fast`/`--ultrafast`, or live TUI `attach`.
+- **`codex-use`:** local `scout`/`ship`/`review` slices with worktree + diff gates, Desktop-visible `run --daemon`, `--fast`/`--ultrafast`/`--service-tier`, or live TUI `attach`.
 - **`mcp-fleet-orchestrator` (if installed):** MCP-managed multi-session fleets, persistent plans/goals, or remote steering/approvals.
 
 ## 1. CLI Quick Reference (Black-Box Rule)
@@ -18,10 +18,10 @@ Run [`scripts/drive.py`](scripts/drive.py) as a black-box CLI. Never open `scrip
 | --- | --- | --- |
 | `preflight` | `--worker <codex\|dsh> --cwd <repo>` | Standalone check (`scout`). |
 | `worktree create` | `--repo <r> --task <slug> --preflight --worker <w> [--base <ref>]` | Preflights, creates worktree + `base_sha`, excludes `.codex-use/`. |
-| `run` | `--worker <w> --mode <scout\|ship> --cwd <d> --prompt-file <f> [--daemon [--archive] [--no-auto-daemon]] [--fast \| --ultrafast] [--with-mcp] [--raw-prompt] [--model <id>] [--effort low\|medium\|high\|xhigh] [--idle-timeout <s>] [--schema <s>] [--image <p>...] [--base <sha>] [--full-output]` | Compact `AuditSummary` (`commands`, `pre_existing_dirty_files`, `raw_log`). `--daemon` binds worktrees to main `projectId` in Codex Desktop's sidebar and unsubscribes lock-free (`--archive` hides). |
-| `resume` | `--session <id>` + `run` flags | Continues thread under `ship` lock (`--fast`/`--ultrafast`, `--idle-timeout`). |
+| `run` | `--worker <w> --mode <scout\|ship> --cwd <d> --prompt-file <f> [--daemon [--archive] [--no-auto-daemon]] [--fast \| --ultrafast \| --service-tier <tier>] [--with-mcp] [--raw-prompt] [--model <id>] [--effort low\|medium\|high\|xhigh\|max\|ultra] [--idle-timeout <s>] [--schema <s>] [--image <p>...] [--base <sha>] [--full-output]` | Compact `AuditSummary` (`commands`, `pre_existing_dirty_files`, `raw_log`). `--daemon` binds worktrees to main `projectId` in Codex Desktop's sidebar and unsubscribes lock-free (`--archive` hides). |
+| `resume` | `--session <id>` + `run` flags | Continues thread under `ship` lock. |
 | `sessions` | `[--cwd <d>] [--ensure-daemon] [--remote <url>]` | Lists Layer A threads + Layer B locks (`--ensure-daemon` starts daemon). |
-| `attach` | `--cwd <d> [--session <id> \| --latest \| --list \| --create] [--fast \| --ultrafast] [--mode scout\|ship] --prompt-file <f> [--idle-timeout <s>] [--schema <s>] [--timeout <s>] [--wait-for-approval] [--remote <url>]` | Pairs via `codex-backend`. `--create` binds `projectId` and boots a warm thread on `not_found` (never `ambiguous` or `desktop_writer_lock`). |
+| `attach` | `--cwd <d> [--session <id> \| --latest \| --list \| --create] [--fast \| --ultrafast \| --service-tier <tier>] [--mode scout\|ship] [--effort <lvl>] --prompt-file <f> [--idle-timeout <s>] [--schema <s>] [--timeout <s>] [--wait-for-approval] [--remote <url>]` | Pairs via `codex-backend`. `--create` binds `projectId` and boots a warm thread on `not_found` (never `ambiguous` or `desktop_writer_lock`). |
 | `review` | `--worker codex --cwd <d> [--model <id>] [--base <br> \| --uncommitted \| --commit <sha>] [--prompt-file <f>]` | Non-interactive diff review (`dsh` exits `1`). |
 | `audit` | `--worker <w> --log <jsonl> [--cwd <d>] [--base <sha>] [--full-output]` | Re-parses `exec`, `daemon`, or `attach` JSONL into `AuditSummary`. |
 | `worktree remove` | `--repo <r> --worktree <wt> [--delete-branch \| --archive-tag [tag]] [--force]` | Cleans caches and `.worktrees`; `--archive-tag` tags HEAD (`archive/<slug>`) before removing worktree + branch; fails closed on dirty files. |
@@ -38,7 +38,7 @@ Run [`scripts/drive.py`](scripts/drive.py) as a black-box CLI. Never open `scrip
 
 **Phase 1 (Setup).** Lock goal, non-goals, core types, and verify command. Run `worktree create --repo <repo> --task <slug> --preflight --worker <w>` for `worktree` + `base_sha`.
 
-**Phase 2 (Execution).** Draft from [`templates/ship-task.md`](templates/ship-task.md) or [`templates/bugfix-task.md`](templates/bugfix-task.md) in `<worktree>/.codex-use/<task>.md` (`info/exclude`, never `.gitignore`) and run `drive.py run` (`--daemon`, `--fast`/`--ultrafast`, `--idle-timeout`) with `--schema skills/codex-use/schemas/receipt.schema.json`:
+**Phase 2 (Execution).** Draft from [`templates/ship-task.md`](templates/ship-task.md) or [`templates/bugfix-task.md`](templates/bugfix-task.md) in `<worktree>/.codex-use/<task>.md` (`info/exclude`, never `.gitignore`) and run `drive.py run` (`--daemon`, `--service-tier`, `--idle-timeout`) with `--schema skills/codex-use/schemas/receipt.schema.json`:
 
 1. **Finish-the-slice:** complete in one turn with reversible assumptions logged; no extra worktrees, pushes, PRs, or side effects.
 2. **Ban list:** no unrequested abstractions, shims, error swallowing, narrating comments, or code-golfing.
