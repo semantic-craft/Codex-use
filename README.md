@@ -51,10 +51,10 @@ Recent empirical studies show that **directly supervising and chatting with AI t
 ## What Changes When You Use `Codex-use`
 
 - **Better mood, zero direct Codex wrangling.** Talk normally to the host agent you actually enjoy using. It writes structured briefs from built-in templates, handles up to 2 automatic `auto-fix` resume rounds, and reports back in clear human prose.
-- **Pick any GPT model, effort tier, and `--fast` speed per task.** Pass `--model <model-id>` (such as `gpt-6.2-astra` or `gpt-6.2-sol`), `--effort medium|high|xhigh`, and optional `--fast` (`service_tier="priority"`) on `run`, `resume`, or `attach`. `drive.py` blocks unsupported `ultra` and `ultrafast` before spawning, isolates headless `codex exec` runs from slow desktop MCP boots by default (`-c mcp_servers={}`, opt back in via `--with-mcp`), and prepends a 1-line subagent preamble skipping workflow-routing skills unless `--raw-prompt` is passed.
-- **No more trusting prose claims.** `drive.py` captures `--json` event streams and returns a compact `AuditSummary` listing real executed commands, real exit codes, changed files, and strict JSON Schema receipts (`--output-schema`).
-- **Isolated git worktrees and write locks.** Every `ship` slice runs in its own linked git worktree protected by an exclusive file lock (`exit code 3` on collision), with automatic `.git/info/exclude` hygiene for `.codex-use/` and cache-safe cleanup.
-- **Zero-setup warm Layer A daemon dispatch (`run --daemon`) & live TUI `attach [--create]`.** Run `drive.py run --worker codex --daemon ...` to auto-start the local Layer A app-server daemon (`codex app-server daemon start`), execute the slice without `codex exec` cold-boot overhead, and auto-archive ephemeral threads on exit (or keep them loaded with `--keep-loaded`). Already have an interactive `codex` TUI running, or want to spin up a persistent warm thread for multi-turn reuse? `drive.py attach --cwd /path/to/repo [--create]` pairs over `AF_UNIX` or `--remote ws://host:port` using pipelined JSON-RPC without stealing writer locks, recovers 0-turn empty-rollout threads automatically, wakes early if a TUI pauses for terminal approval, and cleanly unsubscribes on exit.
+- **Pick any GPT model, effort tier, and `--fast` / `--ultrafast` speed per task.** Pass `--model <model-id>` (including shorthands `6.2sol` / `sol` -> `gpt-6.2-sol` and `6.2a` / `astra` -> `gpt-6.2-astra`), `--effort low|medium|high|xhigh` (shorthands `l`, `m`, `h`, `xh`), and optional `--fast` (`service_tier="priority"`) or `--ultrafast` (`service_tier="ultrafast"`, mutually exclusive) on `run`, `resume`, or `attach`. `drive.py` blocks unsupported `ultra` effort/tiers before spawning, isolates headless `codex exec` runs from slow desktop MCP boots by default (`-c mcp_servers={}`, opt back in via `--with-mcp`), snapshots `pre_existing_dirty_files` before launching so baseline dirty files are never confused with worker edits, enforces `--idle-timeout <sec>` (`exit 124`) against stalled turns, and prepends a 1-line subagent preamble skipping workflow-routing skills unless `--raw-prompt` is passed.
+- **No more trusting prose claims.** `drive.py` captures `--json` event streams and returns a compact `AuditSummary` listing real executed commands, real exit codes, changed files, `pre_existing_dirty_files` (when dirty), and strict JSON Schema receipts (`--output-schema`).
+- **Isolated git worktrees, `fsmonitor` hygiene, and archive-tag cleanup.** Every `ship` slice runs in its own linked git worktree protected by an exclusive file lock (`exit code 3` on collision), passes `-c core.fsmonitor=false` (and `--no-ext-diff --no-textconv`) on git calls to prevent background fsmonitor daemons from holding worktrees open, excludes `.codex-use/` in `.git/info/exclude`, and supports `worktree remove --delete-branch` or `worktree remove --archive-tag` (tagging `archive/<slug>` at worktree HEAD before removing the worktree and branch).
+- **Codex Desktop left-sidebar visibility (`run --daemon`) & live TUI `attach [--create]`.** Antigravity Desktop and local hosts can run `drive.py run --worker codex --daemon ...` with zero external fleet server: `drive.py` honors `CODEX_APP_SERVER_WS_URL` (loopback `ws://` or `unix:///`) before auto-starting `$CODEX_HOME/app-server-control/app-server-control.sock`, resolves linked worktrees back to the main repository's `projectId` (`project/list` + `project/create`) so worktree slices appear directly under the main project in Codex Desktop's left sidebar, and unsubscribes on exit without archiving (releasing the writer lock so Codex Desktop opens the session in-place without `"fork in another chat"`; pass `--archive` to hide ephemeral runs). `drive.py attach --cwd /path/to/repo [--create]` pairs over `AF_UNIX` or `--remote ws://host:port` using pipelined JSON-RPC without stealing writer locks, binds `--create` threads to `projectId`, recovers 0-turn empty-rollout threads automatically, wakes early if a TUI pauses for terminal approval, and cleanly unsubscribes on exit.
 
 ## A Hackable Framework, Not a Rigid Black Box
 
@@ -144,9 +144,12 @@ Draft the brief from `skills/codex-use/templates/` (`scout-task.md`, `ship-task.
 ```bash
 python3 skills/codex-use/scripts/drive.py run \
   --worker codex \
-  --model gpt-6.2-sol \
+  --daemon \
+  --ultrafast \
+  --model 6.2sol \
   --mode ship \
-  --effort high \
+  --effort h \
+  --idle-timeout 120 \
   --cwd /path/to/.worktrees/repo/fix-retry \
   --base <base_sha> \
   --schema skills/codex-use/schemas/receipt.schema.json \
@@ -187,9 +190,10 @@ python3 skills/codex-use/scripts/drive.py attach \
 ### 6. Non-interactive `review`, log `audit`, and cache-safe cleanup
 
 ```bash
-python3 skills/codex-use/scripts/drive.py review --worker codex --model gpt-6.2-astra --cwd /path/to/worktree --base main
+python3 skills/codex-use/scripts/drive.py review --worker codex --model 6.2a --cwd /path/to/worktree --base main
 python3 skills/codex-use/scripts/drive.py audit --worker codex --log /tmp/codex-use-logs/run.jsonl --cwd /path/to/worktree --base <base_sha>
 python3 skills/codex-use/scripts/drive.py worktree remove --repo /path/to/repo --worktree /path/to/.worktrees/repo/fix-retry --delete-branch
+python3 skills/codex-use/scripts/drive.py worktree remove --repo /path/to/repo --worktree /path/to/.worktrees/repo/fix-retry --archive-tag
 ```
 
 ## Running Tests

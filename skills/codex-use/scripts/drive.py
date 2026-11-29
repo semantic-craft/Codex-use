@@ -13,12 +13,14 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import selectors
 import shutil
+import signal
 import socket
 import sqlite3
 import ssl
@@ -26,6 +28,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Iterable, Iterator, Literal, Protocol
 import urllib.parse
@@ -34,7 +37,7 @@ import uuid
 WorkerId = Literal["codex", "dsh"]
 RunMode = Literal["scout", "ship", "review"]
 WriteMode = Literal["scout", "ship"]
-CodexEffort = Literal["medium", "high", "xhigh"]
+CodexEffort = Literal["low", "medium", "high", "xhigh"]
 DshPermissionMode = Literal["read-only", "workspace-write", "danger-full-access"]
 ApprovalPolicy = Literal["ask", "never"]
 ThreadResolutionKind = Literal[
@@ -58,6 +61,7 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_INVALID_ARGS = 2
 EXIT_LOCK_CONFLICT = 3
+EXIT_IDLE_TIMEOUT = 124
 
 NON_ORIGINATING_CLIENT_NAME = "codex-backend"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -89,9 +93,36 @@ USER_INPUT_REQUEST_METHODS: frozenset[str] = frozenset(
     }
 )
 
-CODEX_ALLOWED_EFFORTS: frozenset[str] = frozenset({"medium", "high", "xhigh"})
+CODEX_ALLOWED_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh"})
 CODEX_FORBIDDEN_EFFORTS: frozenset[str] = frozenset({"ultra", "ultrafast"})
-CODEX_ALLOWED_SERVICE_TIERS: frozenset[str] = frozenset({"default", "priority", "flex"})
+CODEX_ALLOWED_SERVICE_TIERS: frozenset[str] = frozenset({"priority", "ultrafast"})
+CODEX_FORBIDDEN_SERVICE_TIERS: frozenset[str] = frozenset({"ultra"})
+CODEX_MODEL_SHORTHANDS: dict[str, str] = {
+    "6.2sol": "gpt-6.2-sol",
+    "62sol": "gpt-6.2-sol",
+    "6.2s": "gpt-6.2-sol",
+    "sol": "gpt-6.2-sol",
+    "6.2a": "gpt-6.2-astra",
+    "62a": "gpt-6.2-astra",
+    "6.2astra": "gpt-6.2-astra",
+    "astra": "gpt-6.2-astra",
+}
+CODEX_EFFORT_SHORTHANDS: dict[str, str] = {
+    "l": "low",
+    "lo": "low",
+    "m": "medium",
+    "med": "medium",
+    "mid": "medium",
+    "md": "medium",
+    "h": "high",
+    "hi": "high",
+    "x": "xhigh",
+    "xh": "xhigh",
+    "xhi": "xhigh",
+    "u": "ultra",
+    "ul": "ultra",
+    "ult": "ultra",
+}
 SUBAGENT_DISPATCH_PREAMBLE = (
     "Dispatched as a subagent for a bounded slice; "
     "skip workflow-routing skills such as session-workflow-router and execute the task directly."
@@ -232,6 +263,7 @@ class AuditSummary:
     raw_log: str
     command: list[str] = field(default_factory=list)
     status: str | None = None
+    pre_existing_dirty_files: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -309,6 +341,7 @@ class DaemonTurnObservation:
     usage: dict[str, Any] | None
     approval_request: dict[str, Any] | None = None
     event_count: int = 0
+    idle_timed_out: bool = False
 
 
 @dataclass(frozen=True)
@@ -322,10 +355,13 @@ class AttachRequest:
     effort: str | None = None
     model: str | None = None
     fast: bool = False
+    ultrafast: bool = False
+    service_tier: str | None = None
     schema_path: Path | None = None
     output_last_message: Path | None = None
     images: tuple[Path, ...] = ()
     timeout: float = DEFAULT_ATTACH_TIMEOUT
+    idle_timeout: float | None = None
     wait_for_approval: bool = False
     remote: str | None = None
     remote_auth_token_env: str | None = None
@@ -339,6 +375,8 @@ class RunRequest:
     effort: str | None = None
     model: str | None = None
     fast: bool = False
+    ultrafast: bool = False
+    service_tier: str | None = None
     with_mcp: bool = False
     permission_mode: str | None = None
     approval_policy: str | None = None
@@ -358,6 +396,8 @@ class ResumeRequest:
     effort: str | None = None
     model: str | None = None
     fast: bool = False
+    ultrafast: bool = False
+    service_tier: str | None = None
     with_mcp: bool = False
     permission_mode: str | None = None
     approval_policy: str | None = None
@@ -423,7 +463,7 @@ def _append_unique(items: list[str], value: str) -> None:
 
 
 def _run_git(cwd: Path, args: list[str], timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
-    cmd = ["git", "-C", str(cwd), *args]
+    cmd = ["git", "-c", "core.fsmonitor=false", "-C", str(cwd), *args]
     try:
         return subprocess.run(
             cmd,
@@ -728,28 +768,65 @@ def _validate_receipt_shape(data: dict[str, Any]) -> bool:
     return True
 
 
+def _normalize_codex_model(model: str | None) -> str | None:
+    if model is None:
+        return None
+    key = model.strip().lower()
+    return CODEX_MODEL_SHORTHANDS.get(key, model)
+
+
+def _normalize_codex_effort(effort: str) -> str:
+    lowered = effort.strip().lower()
+    return CODEX_EFFORT_SHORTHANDS.get(lowered, lowered)
+
+
 def _validate_codex_effort(effort: str) -> CodexEffort:
-    normalized = effort.strip().lower()
-    if normalized in CODEX_FORBIDDEN_EFFORTS or effort not in CODEX_ALLOWED_EFFORTS:
+    normalized = _normalize_codex_effort(effort)
+    if normalized in CODEX_FORBIDDEN_EFFORTS or normalized not in CODEX_ALLOWED_EFFORTS:
         raise ValidationError(
             f"Unsupported Codex reasoning effort {effort!r}. "
             f"Allowed values: {', '.join(sorted(CODEX_ALLOWED_EFFORTS))}. "
             "'ultra' and 'ultrafast' are explicitly forbidden."
         )
-    return effort  # type: ignore[return-value]
+    return normalized  # type: ignore[return-value]
 
 
 def _validate_codex_service_tier(service_tier: str | None) -> str | None:
     if service_tier is None:
         return None
     normalized = service_tier.strip().lower()
-    if normalized in CODEX_FORBIDDEN_EFFORTS or service_tier not in CODEX_ALLOWED_SERVICE_TIERS:
+    if normalized in CODEX_FORBIDDEN_SERVICE_TIERS or normalized not in CODEX_ALLOWED_SERVICE_TIERS:
         raise ValidationError(
             f"Unsupported Codex service tier {service_tier!r}. "
             f"Allowed values: {', '.join(sorted(CODEX_ALLOWED_SERVICE_TIERS))}. "
-            "'ultra' and 'ultrafast' are explicitly forbidden."
+            "'ultra' is explicitly forbidden."
         )
-    return service_tier
+    return normalized
+
+
+def _resolve_requested_service_tier(
+    fast: bool = False,
+    ultrafast: bool = False,
+    service_tier: str | None = None,
+) -> str | None:
+    if fast and ultrafast:
+        raise ValidationError("--fast and --ultrafast are mutually exclusive.")
+    if service_tier is not None:
+        validated = _validate_codex_service_tier(service_tier)
+        if (fast and validated != "priority") or (ultrafast and validated != "ultrafast"):
+            raise ValidationError("Conflicting service tier flags.")
+        return validated
+    if ultrafast:
+        return _validate_codex_service_tier("ultrafast")
+    if fast:
+        return _validate_codex_service_tier("priority")
+    return None
+
+
+def _validate_positive_timeout(value: float | None, flag_name: str) -> float | None:
+    if value is not None and value <= 0:
+        raise ValidationError(f"{flag_name} must be greater than 0.")
+    return value
 
 
 def _apply_prompt_preamble(prompt: str, raw_prompt: bool = False) -> str:
@@ -835,6 +912,8 @@ class CodexAdapter:
 
     def build_run_cmd(self, req: RunRequest) -> list[str]:
         effort = _validate_codex_effort(req.effort or "medium")
+        tier = _resolve_requested_service_tier(req.fast, req.ultrafast, req.service_tier)
+        model = _normalize_codex_model(req.model)
         sandbox = "read-only" if req.mode == "scout" else "workspace-write"
         cmd = [
             _codex_command_binary(),
@@ -848,15 +927,15 @@ class CodexAdapter:
         ]
         if not req.with_mcp:
             cmd.extend(["-c", "mcp_servers={}"])
-        if req.fast:
-            cmd.extend(["-c", 'service_tier="priority"'])
+        if tier is not None:
+            cmd.extend(["-c", f'service_tier="{tier}"'])
         cmd.append("--json")
         if req.output_last_message is not None:
             cmd.extend(["-o", str(req.output_last_message)])
         if req.schema_path is not None:
             cmd.extend(["--output-schema", str(req.schema_path)])
-        if req.model:
-            cmd.extend(["-m", req.model])
+        if model:
+            cmd.extend(["-m", model])
         for extra_dir in req.add_dirs:
             cmd.extend(["--add-dir", str(extra_dir)])
         for img in req.images:
@@ -868,6 +947,8 @@ class CodexAdapter:
         if not req.session_id.strip():
             raise ValidationError("resume requires a non-empty --session id.")
         effort = _validate_codex_effort(req.effort) if req.effort is not None else None
+        tier = _resolve_requested_service_tier(req.fast, req.ultrafast, req.service_tier)
+        model = _normalize_codex_model(req.model)
         # `codex exec resume` rejects `-s` and `-C`; cwd is passed via subprocess `cwd=`.
         cmd = [_codex_command_binary(), "exec", "resume", req.session_id, "--json"]
         if req.output_last_message is not None:
@@ -878,10 +959,10 @@ class CodexAdapter:
             cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
         if not req.with_mcp:
             cmd.extend(["-c", "mcp_servers={}"])
-        if req.fast:
-            cmd.extend(["-c", 'service_tier="priority"'])
-        if req.model:
-            cmd.extend(["-m", req.model])
+        if tier is not None:
+            cmd.extend(["-c", f'service_tier="{tier}"'])
+        if model:
+            cmd.extend(["-m", model])
         for img in req.images:
             cmd.extend(["--image", str(img)])
         cmd.append("-")
@@ -893,6 +974,7 @@ class CodexAdapter:
         )
         if selectors > 1:
             raise ValidationError("Specify at most one of --base, --uncommitted, or --commit.")
+        model = _normalize_codex_model(req.model)
         cmd = [_codex_command_binary(), "exec", "review", "--json"]
         if req.base is not None:
             cmd.extend(["--base", req.base])
@@ -902,8 +984,8 @@ class CodexAdapter:
             cmd.append("--uncommitted")
         if req.output_last_message is not None:
             cmd.extend(["-o", str(req.output_last_message)])
-        if req.model:
-            cmd.extend(["-m", req.model])
+        if model:
+            cmd.extend(["-m", model])
         if req.has_prompt:
             cmd.append("-")
         return cmd
@@ -1184,10 +1266,22 @@ class DshAdapter:
                 "dsh --profile headless does not support --image attachments. "
                 "Remove --image or use --worker codex."
             )
-        if req.fast:
+        if req.fast and req.ultrafast:
+            raise ValidationError("--fast and --ultrafast are mutually exclusive.")
+        if req.fast or req.service_tier == "priority":
             raise ValidationError(
                 'dsh --profile headless does not support --fast (service_tier="priority"). '
                 "Remove --fast or use --worker codex."
+            )
+        if req.ultrafast or req.service_tier == "ultrafast":
+            raise ValidationError(
+                'dsh --profile headless does not support --ultrafast (service_tier="ultrafast"). '
+                "Remove --ultrafast or use --worker codex."
+            )
+        if req.service_tier:
+            raise ValidationError(
+                f"dsh --profile headless does not support service_tier={req.service_tier!r}. "
+                "Use --worker codex."
             )
         if req.with_mcp:
             raise ValidationError(
@@ -1219,10 +1313,22 @@ class DshAdapter:
                 "dsh --profile headless does not support --image attachments. "
                 "Remove --image or use --worker codex."
             )
-        if req.fast:
+        if req.fast and req.ultrafast:
+            raise ValidationError("--fast and --ultrafast are mutually exclusive.")
+        if req.fast or req.service_tier == "priority":
             raise ValidationError(
                 'dsh --profile headless does not support --fast (service_tier="priority"). '
                 "Remove --fast or use --worker codex."
+            )
+        if req.ultrafast or req.service_tier == "ultrafast":
+            raise ValidationError(
+                'dsh --profile headless does not support --ultrafast (service_tier="ultrafast"). '
+                "Remove --ultrafast or use --worker codex."
+            )
+        if req.service_tier:
+            raise ValidationError(
+                f"dsh --profile headless does not support service_tier={req.service_tier!r}. "
+                "Use --worker codex."
             )
         if req.with_mcp:
             raise ValidationError(
@@ -1495,18 +1601,13 @@ def get_adapter(worker: str) -> WorkerAdapter:
     return ADAPTERS[worker]  # type: ignore[index]
 
 
-def collect_git_diff_files(cwd: Path | None, base: str | None = None) -> list[str]:
+def collect_dirty_files(cwd: Path | None) -> list[str]:
     if cwd is None or not cwd.exists():
         return []
     ctx = inspect_git_context(cwd)
     if not ctx.is_git_repo:
         return []
     files: list[str] = []
-    if base:
-        diff_res = _run_git(cwd, ["diff", "--name-only", f"{base}..HEAD"])
-        if diff_res.returncode == 0:
-            for line in diff_res.stdout.splitlines():
-                _append_unique(files, line.strip())
     status_res = _run_git(cwd, ["status", "--porcelain"])
     if status_res.returncode == 0:
         for line in status_res.stdout.splitlines():
@@ -1515,6 +1616,26 @@ def collect_git_diff_files(cwd: Path | None, base: str | None = None) -> list[st
                 if " -> " in path_part:
                     path_part = path_part.split(" -> ", 1)[1].strip()
                 _append_unique(files, path_part)
+    return files
+
+
+def collect_git_diff_files(cwd: Path | None, base: str | None = None) -> list[str]:
+    if cwd is None or not cwd.exists():
+        return []
+    ctx = inspect_git_context(cwd)
+    if not ctx.is_git_repo:
+        return []
+    files: list[str] = []
+    if base:
+        diff_res = _run_git(
+            cwd,
+            ["diff", "--no-ext-diff", "--no-textconv", "--name-only", f"{base}..HEAD"],
+        )
+        if diff_res.returncode == 0:
+            for line in diff_res.stdout.splitlines():
+                _append_unique(files, line.strip())
+    for dirty_path in collect_dirty_files(cwd):
+        _append_unique(files, dirty_path)
     return files
 
 
@@ -1646,6 +1767,7 @@ def remove_worktree(
     worktree: Path,
     force: bool = False,
     delete_branch: bool = False,
+    archive_tag: str | None = None,
 ) -> dict[str, Any]:
     ctx = inspect_git_context(repo)
     if not ctx.is_git_repo or ctx.git_root is None:
@@ -1662,16 +1784,47 @@ def remove_worktree(
         if candidate and candidate != "HEAD":
             branch_name = candidate
 
+    resolved_archive_tag: str | None = None
+    head_sha: str | None = None
+    if archive_tag is not None:
+        raw_tag = archive_tag.strip()
+        if not raw_tag:
+            raise ValidationError("--archive-tag must not be empty.")
+        if raw_tag == "auto":
+            slug = (
+                branch_name[len("codex-use/") :]
+                if (branch_name and branch_name.startswith("codex-use/"))
+                else (branch_name or wt_resolved.name)
+            )
+            resolved_archive_tag = f"archive/{slug}"
+        else:
+            resolved_archive_tag = raw_tag
+        head_res = _run_git(wt_resolved, ["rev-parse", "--verify", "HEAD"])
+        head_sha = head_res.stdout.strip() if head_res.returncode == 0 else None
+        if not head_sha:
+            raise DriverRuntimeError(
+                f"Cannot resolve worktree HEAD for --archive-tag: {(head_res.stderr or head_res.stdout).strip()}"
+            )
+
     cleaned_caches: list[str] = []
     with acquire_ship_lock(wt_resolved, "remove"):
         if not force:
             cleaned_caches = _clean_safe_disposables(wt_resolved)
+        if resolved_archive_tag is not None:
+            assert head_sha is not None
+            tag_res = _run_git(repo_root, ["tag", resolved_archive_tag, head_sha])
+            if tag_res.returncode != 0:
+                raise DriverRuntimeError(
+                    f"git tag {resolved_archive_tag!r} failed: {(tag_res.stderr or tag_res.stdout).strip()}"
+                )
         args = ["worktree", "remove"]
         if force:
             args.append("--force")
         args.append(str(wt_resolved))
         rem_res = _run_git(repo_root, args, timeout=30.0)
         if rem_res.returncode != 0:
+            if resolved_archive_tag is not None:
+                _run_git(repo_root, ["tag", "-d", resolved_archive_tag])
             raise DriverRuntimeError(
                 f"git worktree remove failed: {(rem_res.stderr or rem_res.stdout).strip()}"
             )
@@ -1679,12 +1832,12 @@ def remove_worktree(
     _prune_empty_worktree_parents(wt_resolved)
 
     branch_deleted = False
-    if delete_branch and branch_name:
-        flag = "-D" if force else "-d"
+    if (delete_branch or resolved_archive_tag is not None) and branch_name:
+        flag = "-D" if (force or resolved_archive_tag is not None) else "-d"
         del_res = _run_git(repo_root, ["branch", flag, branch_name])
         branch_deleted = del_res.returncode == 0
 
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "repo": str(repo_root),
         "removed": str(wt_resolved),
@@ -1692,6 +1845,9 @@ def remove_worktree(
         "branch_deleted": branch_deleted,
         "cleaned_caches": cleaned_caches,
     }
+    if resolved_archive_tag is not None:
+        result["archive_tag"] = resolved_archive_tag
+    return result
 
 
 def _read_prompt(prompt_file: str | None, prompt_text: str | None, required: bool) -> str | None:
@@ -1742,6 +1898,8 @@ def _serialize_audit_summary(summary: AuditSummary, full_output: bool) -> dict[s
     if data.get("status") is None:
         data.pop("status", None)
     if not full_output:
+        if not data.get("pre_existing_dirty_files"):
+            data.pop("pre_existing_dirty_files", None)
         for cmd_entry in data["commands"]:
             if cmd_entry.get("exit_code") == 0 and cmd_entry.get("output_preview") == "":
                 cmd_entry.pop("output_preview", None)
@@ -1842,6 +2000,16 @@ def _probe_daemon_socket_from_cli() -> Path | None:
     return Path(sock_path) if isinstance(sock_path, str) and sock_path else None
 
 
+def _is_loopback_ws_host(hostname: str) -> bool:
+    lowered = hostname.strip().lower()
+    if lowered == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(lowered).is_loopback
+    except ValueError:
+        return False
+
+
 def resolve_daemon_endpoint(
     remote: str | None = None,
     remote_auth_token_env: str | None = None,
@@ -1858,6 +2026,60 @@ def resolve_daemon_endpoint(
 
     home = codex_home if codex_home is not None else _resolve_codex_home()
     default_sock = home / "app-server-control" / "app-server-control.sock"
+
+    if remote is None:
+        env_ws = os.environ.get("CODEX_APP_SERVER_WS_URL", "").strip()
+        if env_ws:
+            if env_ws.startswith("unix://"):
+                raw_sock = env_ws[len("unix://") :]
+                if not raw_sock.startswith("/"):
+                    raise ValidationError(
+                        f"Invalid CODEX_APP_SERVER_WS_URL unix endpoint {env_ws!r}. "
+                        "Expected 'unix:///absolute/path'."
+                    )
+                return DaemonEndpoint(
+                    transport="unix",
+                    address=raw_sock,
+                    host_header="localhost",
+                    ws_path="/rpc",
+                    bearer_token=bearer_token,
+                    is_custom_remote=True,
+                )
+            parsed_env = urllib.parse.urlsplit(env_ws)
+            if (
+                parsed_env.scheme != "ws"
+                or not parsed_env.hostname
+                or not _is_loopback_ws_host(parsed_env.hostname)
+            ):
+                raise ValidationError(
+                    f"Unsupported CODEX_APP_SERVER_WS_URL {env_ws!r}. "
+                    "Use a loopback ws://127.0.0.1:port[/path] or unix:///path."
+                )
+            try:
+                env_port = parsed_env.port
+            except ValueError as exc:
+                raise ValidationError(
+                    f"Invalid port in CODEX_APP_SERVER_WS_URL {env_ws!r}."
+                ) from exc
+            resolved_env_port = env_port if env_port is not None else 80
+            env_host_only = (
+                f"[{parsed_env.hostname}]" if ":" in parsed_env.hostname else parsed_env.hostname
+            )
+            env_host_header = (
+                env_host_only if resolved_env_port == 80 else f"{env_host_only}:{resolved_env_port}"
+            )
+            env_ws_path = parsed_env.path or "/rpc"
+            if parsed_env.query:
+                env_ws_path = f"{env_ws_path}?{parsed_env.query}"
+            return DaemonEndpoint(
+                transport="tcp",
+                address=parsed_env.hostname,
+                host_header=env_host_header,
+                ws_path=env_ws_path,
+                port=resolved_env_port,
+                bearer_token=bearer_token,
+                is_custom_remote=True,
+            )
 
     if remote is None or remote == "unix://":
         sock_candidate = default_sock
@@ -2950,29 +3172,137 @@ def _is_unmaterialized_rollout_error(exc: JsonRpcError) -> bool:
     return "no rollout found" in lowered or ("rollout" in lowered and "is empty" in lowered)
 
 
+def _resolve_canonical_project_root(cwd: Path) -> Path:
+    ctx = inspect_git_context(cwd)
+    if (
+        ctx.is_linked_worktree
+        and ctx.git_common_dir is not None
+        and ctx.git_common_dir.name == ".git"
+    ):
+        return ctx.git_common_dir.parent.resolve()
+    if ctx.git_root is not None:
+        return ctx.git_root.resolve()
+    return cwd.resolve()
+
+
+def _extract_project_id(obj: Any) -> str | None:
+    if not isinstance(obj, dict):
+        return None
+    nested = obj.get("project")
+    if isinstance(nested, dict):
+        nested_id = nested.get("id") or nested.get("projectId")
+        if isinstance(nested_id, str) and nested_id.strip():
+            return nested_id.strip()
+    direct_id = obj.get("id") or obj.get("projectId")
+    if isinstance(direct_id, str) and direct_id.strip():
+        return direct_id.strip()
+    return None
+
+
+def _extract_project_root_paths(project_obj: dict[str, Any]) -> list[Path]:
+    roots_out: list[Path] = []
+    raw_roots = project_obj.get("roots")
+    if isinstance(raw_roots, list):
+        for entry in raw_roots:
+            raw_path = (
+                entry.get("path") or entry.get("rootPath")
+                if isinstance(entry, dict)
+                else entry
+            )
+            if isinstance(raw_path, str) and raw_path.strip():
+                with contextlib.suppress(OSError):
+                    roots_out.append(Path(raw_path).resolve())
+    for fallback_key in ("rootPath", "path"):
+        raw_val = project_obj.get(fallback_key)
+        if isinstance(raw_val, str) and raw_val.strip():
+            with contextlib.suppress(OSError):
+                roots_out.append(Path(raw_val).resolve())
+    return roots_out
+
+
+def _resolve_or_create_daemon_project_id(
+    rpc: AppServerRpcClient,
+    cwd: Path,
+    deadline: float,
+) -> str | None:
+    target_root = _resolve_canonical_project_root(cwd)
+    try:
+        list_res = rpc.request("project/list", {}, deadline=deadline)
+    except (JsonRpcError, DriverRuntimeError, TimeoutError, OSError):
+        return None
+
+    raw_projects = (
+        list_res.get("projects")
+        if isinstance(list_res.get("projects"), list)
+        else list_res.get("data")
+    )
+    best_ancestor_id: str | None = None
+    best_ancestor_depth = -1
+    if isinstance(raw_projects, list):
+        for proj in raw_projects:
+            if not isinstance(proj, dict):
+                continue
+            pid = _extract_project_id(proj)
+            if not pid:
+                continue
+            for cand_root in _extract_project_root_paths(proj):
+                if cand_root == target_root:
+                    return pid
+                if target_root.is_relative_to(cand_root):
+                    depth = len(cand_root.parts)
+                    if depth > best_ancestor_depth:
+                        best_ancestor_depth = depth
+                        best_ancestor_id = pid
+    if best_ancestor_id is not None:
+        return best_ancestor_id
+
+    digest = hashlib.sha256(str(target_root).encode("utf-8")).hexdigest()[:32]
+    try:
+        create_res = rpc.request(
+            "project/create",
+            {
+                "idempotencyKey": f"codex-use-project:{digest}",
+                "name": target_root.name or str(target_root),
+                "rootPath": str(target_root),
+            },
+            deadline=deadline,
+        )
+    except (JsonRpcError, DriverRuntimeError, TimeoutError, OSError):
+        return None
+    return _extract_project_id(create_res)
+
+
 def _build_thread_start_params(
     cwd: Path,
     mode: WriteMode,
     model: str | None = None,
     effort: str | None = None,
     fast: bool = False,
+    ultrafast: bool = False,
+    service_tier: str | None = None,
+    project_id: str | None = None,
     with_mcp: bool = True,
     approval_policy: str | None = "never",
 ) -> dict[str, Any]:
     sandbox = "read-only" if mode == "scout" else "workspace-write"
+    normalized_model = _normalize_codex_model(model)
+    validated_effort = _validate_codex_effort(effort) if effort is not None else None
+    resolved_tier = _resolve_requested_service_tier(fast, ultrafast, service_tier)
     params: dict[str, Any] = {
         "cwd": str(cwd),
         "sandbox": sandbox,
     }
+    if project_id is not None:
+        params["projectId"] = project_id
     if approval_policy is not None:
         params["approvalPolicy"] = approval_policy
-    if model is not None:
-        params["model"] = model
-    if fast:
-        params["serviceTier"] = _validate_codex_service_tier("priority")
+    if normalized_model is not None:
+        params["model"] = normalized_model
+    if resolved_tier is not None:
+        params["serviceTier"] = resolved_tier
     config: dict[str, Any] = {}
-    if effort is not None:
-        config["model_reasoning_effort"] = effort
+    if validated_effort is not None:
+        config["model_reasoning_effort"] = validated_effort
     if not with_mcp:
         config["mcp_servers"] = {}
     if config:
@@ -3021,6 +3351,48 @@ def _synthesize_started_thread(
         updated_at=int(time.time()),
         created_at=int(time.time()),
     )
+
+
+class _IdleTimeoutError(Exception):
+    pass
+
+
+def _next_message_with_idle_guard(
+    rpc: AppServerRpcClient,
+    deadline: float,
+    last_event_ts: float,
+    idle_timeout: float | None,
+) -> tuple[dict[str, Any], float]:
+    if rpc.has_pending():
+        msg = rpc.next_message(deadline)
+        return msg, time.monotonic()
+    if idle_timeout is None:
+        msg = rpc.next_message(deadline)
+        return msg, time.monotonic()
+    while True:
+        now = time.monotonic()
+        rem_total = deadline - now
+        if rem_total <= 0:
+            raise TimeoutError("Timed out waiting on Codex app-server WebSocket.")
+        rem_idle = (last_event_ts + idle_timeout) - now
+        if rem_idle <= 0:
+            raise _IdleTimeoutError()
+        readable = rpc.wait_readable(min(rem_total, rem_idle))
+        now_after = time.monotonic()
+        if not readable:
+            if (now_after - last_event_ts) >= idle_timeout:
+                raise _IdleTimeoutError()
+            if now_after >= deadline:
+                raise TimeoutError("Timed out waiting on Codex app-server WebSocket.")
+            continue
+        msg_deadline = min(deadline, last_event_ts + idle_timeout)
+        try:
+            msg = rpc.next_message(msg_deadline)
+        except TimeoutError:
+            if (time.monotonic() - last_event_ts) >= idle_timeout:
+                raise _IdleTimeoutError() from None
+            raise
+        return msg, time.monotonic()
 
 
 def _dispatch_and_observe_turn(
@@ -3154,17 +3526,67 @@ def _dispatch_and_observe_turn(
                     )
 
         is_active = current_status.get("type") == "active"
+        resolved_tier = _resolve_requested_service_tier(
+            req.fast, req.ultrafast, req.service_tier
+        )
+        normalized_model = _normalize_codex_model(req.model)
         has_turn_overrides = (
             force_turn_start
-            or req.model is not None
+            or normalized_model is not None
             or req.effort is not None
-            or req.fast
+            or resolved_tier is not None
             or schema_dict is not None
         )
+        last_event_ts = time.monotonic()
 
-        if is_active and (req.model is not None or req.effort is not None or req.fast):
+        if is_active and (
+            normalized_model is not None or req.effort is not None or resolved_tier is not None
+        ):
             while is_active:
-                msg = rpc.next_message(deadline)
+                try:
+                    msg, last_event_ts = _next_message_with_idle_guard(
+                        rpc, deadline, last_event_ts, req.idle_timeout
+                    )
+                except _IdleTimeoutError:
+                    assert req.idle_timeout is not None
+                    _append_unique(
+                        errors,
+                        f"Idle timeout exceeded after {req.idle_timeout:g}s.",
+                    )
+                    return DaemonTurnObservation(
+                        thread_id=thread_id,
+                        turn_id=None,
+                        client_user_message_id=client_msg_id,
+                        dispatch_method="turn/start",
+                        queued_behind_active_turn=True,
+                        status="timeout",
+                        commands=commands,
+                        changed_files=changed_files,
+                        errors=errors,
+                        final_message=final_message,
+                        usage=usage,
+                        event_count=event_count,
+                        idle_timed_out=True,
+                    )
+                except TimeoutError:
+                    _append_unique(
+                        errors,
+                        f"timeout: Timed out after {req.timeout:g}s waiting for live TUI turn completion.",
+                    )
+                    return DaemonTurnObservation(
+                        thread_id=thread_id,
+                        turn_id=None,
+                        client_user_message_id=client_msg_id,
+                        dispatch_method="turn/start",
+                        queued_behind_active_turn=True,
+                        status="timeout",
+                        commands=commands,
+                        changed_files=changed_files,
+                        errors=errors,
+                        final_message=final_message,
+                        usage=usage,
+                        event_count=event_count,
+                    )
                 event_count += 1
                 classified = _classify_server_interactive_request(msg, thread_id)
                 if classified is not None and not req.wait_for_approval:
@@ -3241,15 +3663,16 @@ def _dispatch_and_observe_turn(
                 "clientUserMessageId": client_msg_id,
                 "input": input_items,
             }
-            if req.model is not None:
-                turn_params["model"] = req.model
+            if normalized_model is not None:
+                turn_params["model"] = normalized_model
             if req.effort is not None:
                 turn_params["effort"] = req.effort
-            if req.fast:
-                turn_params["serviceTier"] = _validate_codex_service_tier("priority")
+            if resolved_tier is not None:
+                turn_params["serviceTier"] = resolved_tier
             if schema_dict is not None:
                 turn_params["outputSchema"] = schema_dict
             start_res = rpc.request("turn/start", turn_params, deadline=deadline)
+            last_event_ts = time.monotonic()
             turn_obj = start_res.get("turn") if isinstance(start_res.get("turn"), dict) else {}
             if isinstance(turn_obj.get("id"), str) and turn_obj["id"]:
                 target_turn_id = turn_obj["id"]
@@ -3265,6 +3688,7 @@ def _dispatch_and_observe_turn(
                 },
                 deadline=deadline,
             )
+            last_event_ts = time.monotonic()
 
         if not subscribed:
             post_status_type = "active"
@@ -3313,7 +3737,30 @@ def _dispatch_and_observe_turn(
 
         while True:
             try:
-                msg = rpc.next_message(deadline)
+                msg, last_event_ts = _next_message_with_idle_guard(
+                    rpc, deadline, last_event_ts, req.idle_timeout
+                )
+            except _IdleTimeoutError:
+                assert req.idle_timeout is not None
+                _append_unique(
+                    errors,
+                    f"Idle timeout exceeded after {req.idle_timeout:g}s.",
+                )
+                return DaemonTurnObservation(
+                    thread_id=thread_id,
+                    turn_id=target_turn_id,
+                    client_user_message_id=client_msg_id,
+                    dispatch_method=dispatch_method,
+                    queued_behind_active_turn=queued_behind_active_turn,
+                    status="timeout",
+                    commands=commands,
+                    changed_files=changed_files,
+                    errors=errors,
+                    final_message=final_message,
+                    usage=usage,
+                    event_count=event_count,
+                    idle_timed_out=True,
+                )
             except TimeoutError:
                 _append_unique(
                     errors,
@@ -3538,6 +3985,16 @@ def _dispatch_and_observe_turn(
         rpc.unsubscribe_quietly(thread_id)
 
 
+def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
+    if hasattr(os, "killpg"):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=2.0)
+
+
 def _execute_worker(
     adapter: WorkerAdapter,
     cmd: list[str],
@@ -3548,21 +4005,101 @@ def _execute_worker(
     output_last_message: Path | None,
     base_sha: str | None = None,
     full_output: bool = False,
+    timeout: float | None = None,
+    idle_timeout: float | None = None,
+    pre_existing_dirty_files: list[str] | None = None,
 ) -> AuditSummary:
     stderr_path = log_path.with_suffix(".stderr.log")
+    idle_timed_out = False
+    wall_timed_out = False
     try:
-        with log_path.open("w", encoding="utf-8") as stdout_f, stderr_path.open(
+        with log_path.open("wb") as stdout_f, stderr_path.open(
             "w", encoding="utf-8"
         ) as stderr_f:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
-                input=prompt,
-                stdout=stdout_f,
+                stdin=subprocess.PIPE if prompt is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=stderr_f,
-                text=True,
                 cwd=str(cwd),
-                check=False,
+                start_new_session=True,
             )
+            stdin_writer: threading.Thread | None = None
+            if prompt is not None and proc.stdin is not None:
+                stdin_pipe = proc.stdin
+                prompt_bytes = prompt.encode("utf-8")
+
+                def _feed_stdin() -> None:
+                    with contextlib.suppress(BrokenPipeError, OSError):
+                        stdin_pipe.write(prompt_bytes)
+                    with contextlib.suppress(OSError):
+                        stdin_pipe.close()
+
+                stdin_writer = threading.Thread(target=_feed_stdin, daemon=True)
+                stdin_writer.start()
+
+            assert proc.stdout is not None
+            stdout_fd = proc.stdout.fileno()
+            start_ts = time.monotonic()
+            last_activity_ts = start_ts
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(stdout_fd, selectors.EVENT_READ)
+                while True:
+                    now = time.monotonic()
+                    if idle_timeout is not None and (now - last_activity_ts) >= idle_timeout:
+                        _terminate_process_group(proc)
+                        idle_timed_out = True
+                        break
+                    if timeout is not None and (now - start_ts) >= timeout:
+                        _terminate_process_group(proc)
+                        wall_timed_out = True
+                        break
+                    slices: list[float] = [1.0]
+                    if idle_timeout is not None:
+                        slices.append(max(0.0, (last_activity_ts + idle_timeout) - now))
+                    if timeout is not None:
+                        slices.append(max(0.0, (start_ts + timeout) - now))
+                    ready = sel.select(min(slices))
+                    if not ready:
+                        continue
+                    chunk = os.read(stdout_fd, 65536)
+                    if not chunk:
+                        break
+                    last_activity_ts = time.monotonic()
+                    stdout_f.write(chunk)
+                    stdout_f.flush()
+            finally:
+                with contextlib.suppress(Exception):
+                    sel.unregister(stdout_fd)
+                with contextlib.suppress(Exception):
+                    sel.close()
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+
+            while not idle_timed_out and not wall_timed_out and proc.poll() is None:
+                now = time.monotonic()
+                if idle_timeout is not None and (now - last_activity_ts) >= idle_timeout:
+                    _terminate_process_group(proc)
+                    idle_timed_out = True
+                    break
+                if timeout is not None and (now - start_ts) >= timeout:
+                    _terminate_process_group(proc)
+                    wall_timed_out = True
+                    break
+                wait_slices: list[float] = [0.05]
+                if idle_timeout is not None:
+                    wait_slices.append(max(0.0, (last_activity_ts + idle_timeout) - now))
+                if timeout is not None:
+                    wait_slices.append(max(0.0, (start_ts + timeout) - now))
+                try:
+                    proc.wait(timeout=min(wait_slices))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+
+            if stdin_writer is not None:
+                stdin_writer.join(timeout=1.0)
     except FileNotFoundError as exc:
         raise DriverRuntimeError(f"Worker binary not found when executing: {cmd[0]}") from exc
 
@@ -3577,10 +4114,21 @@ def _execute_worker(
             raw_final_message = file_msg
 
     errors = list(parsed.errors)
-    if proc.returncode != 0 and not errors:
-        stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
-        if stderr_text:
-            _append_unique(errors, _preview(stderr_text, limit=600))
+    if idle_timed_out and idle_timeout is not None:
+        _append_unique(errors, f"Idle timeout exceeded after {idle_timeout:g}s.")
+        worker_exit_code = EXIT_IDLE_TIMEOUT
+        status_val: str | None = "timeout"
+    elif wall_timed_out and timeout is not None:
+        _append_unique(errors, f"Timed out after {timeout:g}s.")
+        worker_exit_code = EXIT_IDLE_TIMEOUT
+        status_val = "timeout"
+    else:
+        worker_exit_code = proc.returncode if proc.returncode is not None else EXIT_ERROR
+        status_val = None
+        if worker_exit_code != 0 and not errors:
+            stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+            if stderr_text:
+                _append_unique(errors, _preview(stderr_text, limit=600))
 
     receipt, receipt_valid = parse_receipt(raw_final_message)
     summary_final_message: str | None = (
@@ -3597,7 +4145,7 @@ def _execute_worker(
         worker=adapter.name,
         mode=mode,
         session_id=parsed.session_id,
-        exit_code=proc.returncode,
+        exit_code=worker_exit_code,
         commands=commands,
         changed_files=parsed.changed_files,
         git_diff_files=git_diff_files,
@@ -3608,6 +4156,8 @@ def _execute_worker(
         usage=parsed.usage,
         raw_log=str(log_path),
         command=cmd,
+        status=status_val,
+        pre_existing_dirty_files=list(pre_existing_dirty_files or ()),
     )
 
 
@@ -3659,6 +4209,7 @@ def _handle_worktree_remove(args: argparse.Namespace) -> int:
         Path(args.worktree),
         force=args.force,
         delete_branch=args.delete_branch,
+        archive_tag=args.archive_tag,
     )
     _emit_json(result)
     return EXIT_OK
@@ -3698,6 +4249,7 @@ def _build_daemon_audit_summary(
     log_path: Path,
     base_sha: str | None,
     full_output: bool,
+    pre_existing_dirty_files: list[str] | None = None,
 ) -> tuple[AuditSummary, int]:
     if req.output_last_message is not None and observation.final_message:
         req.output_last_message.parent.mkdir(parents=True, exist_ok=True)
@@ -3733,7 +4285,10 @@ def _build_daemon_audit_summary(
         and (req.schema_path is None or receipt_valid is True)
         and not (req.mode == "scout" and observation.changed_files)
     )
-    exit_code = EXIT_OK if ok_turn else EXIT_ERROR
+    if observation.idle_timed_out:
+        exit_code = EXIT_IDLE_TIMEOUT
+    else:
+        exit_code = EXIT_OK if ok_turn else EXIT_ERROR
     summary = AuditSummary(
         worker="codex",
         mode=req.mode,
@@ -3750,6 +4305,7 @@ def _build_daemon_audit_summary(
         raw_log=str(log_path),
         command=["codex-app-server", endpoint.display(), observation.dispatch_method, thread_id],
         status=observation.status,
+        pre_existing_dirty_files=list(pre_existing_dirty_files or ()),
     )
     return summary, exit_code
 
@@ -3833,9 +4389,11 @@ def _run_codex_via_daemon(
     images: tuple[Path, ...],
     prompt: str,
 ) -> int:
-    if args.timeout <= 0:
-        raise ValidationError("--timeout must be greater than 0.")
+    _validate_positive_timeout(args.timeout, "--timeout")
+    idle_timeout = _validate_positive_timeout(args.idle_timeout, "--idle-timeout")
     effort = _validate_codex_effort(args.effort or "medium")
+    service_tier = _resolve_requested_service_tier(args.fast, args.ultrafast)
+    normalized_model = _normalize_codex_model(args.model)
     _maybe_exclude_local_prompt_dir(resolved_cwd, args.prompt_file)
     log_path = _prepare_log_path(
         Path(args.log_dir) if args.log_dir else None,
@@ -3849,12 +4407,15 @@ def _run_codex_via_daemon(
         mode=args.mode,
         cwd=resolved_cwd,
         effort=effort,
-        model=args.model,
+        model=normalized_model,
         fast=args.fast,
+        ultrafast=args.ultrafast,
+        service_tier=service_tier,
         schema_path=schema_path,
         output_last_message=out_msg,
         images=images,
         timeout=args.timeout,
+        idle_timeout=idle_timeout,
         wait_for_approval=False,
         remote=args.remote,
         remote_auth_token_env=args.remote_auth_token_env,
@@ -3873,6 +4434,7 @@ def _run_codex_via_daemon(
         else contextlib.nullcontext()
     )
     with lock_cm:
+        pre_dirty = collect_dirty_files(resolved_cwd)
         try:
             rpc, endpoint = _connect_daemon_rpc(
                 endpoint=endpoint,
@@ -3896,12 +4458,20 @@ def _run_codex_via_daemon(
         started_thread: LoadedTuiThread | None = None
         try:
             rpc.initialize(deadline=min(deadline, time.monotonic() + DEFAULT_DISCOVERY_TIMEOUT))
+            project_id = _resolve_or_create_daemon_project_id(
+                rpc=rpc,
+                cwd=resolved_cwd,
+                deadline=min(deadline, time.monotonic() + DEFAULT_DISCOVERY_TIMEOUT),
+            )
             start_params = _build_thread_start_params(
                 cwd=resolved_cwd,
                 mode=req.mode,
                 model=req.model,
                 effort=effort,
                 fast=req.fast,
+                ultrafast=req.ultrafast,
+                service_tier=req.service_tier,
+                project_id=project_id,
                 with_mcp=args.with_mcp,
                 approval_policy="never",
             )
@@ -3928,7 +4498,7 @@ def _run_codex_via_daemon(
                 force_turn_start=True,
             )
         finally:
-            if started_thread is not None and not args.keep_loaded:
+            if started_thread is not None and args.archive:
                 rpc.archive_quietly(started_thread.thread_id)
             rpc.close()
 
@@ -3941,6 +4511,7 @@ def _run_codex_via_daemon(
         log_path=log_path,
         base_sha=args.base,
         full_output=args.full_output,
+        pre_existing_dirty_files=pre_dirty,
     )
     _emit_json(_serialize_audit_summary(summary, full_output=args.full_output))
     return exit_code
@@ -3952,8 +4523,16 @@ def _handle_run(args: argparse.Namespace) -> int:
         raise ValidationError("--daemon is only supported for --worker codex.")
     if args.keep_loaded and not args.daemon:
         raise ValidationError("--keep-loaded requires --daemon.")
+    if args.archive and not args.daemon:
+        raise ValidationError("--archive requires --daemon.")
+    if args.archive and args.keep_loaded:
+        raise ValidationError("--archive and --keep-loaded are mutually exclusive.")
     if args.no_auto_daemon and not args.daemon:
         raise ValidationError("--no-auto-daemon requires --daemon.")
+    if args.fast and args.ultrafast:
+        raise ValidationError("--fast and --ultrafast are mutually exclusive.")
+    _validate_positive_timeout(args.timeout, "--timeout")
+    idle_timeout = _validate_positive_timeout(args.idle_timeout, "--idle-timeout")
 
     cwd = Path(args.cwd)
     if not cwd.is_dir():
@@ -3988,6 +4567,7 @@ def _handle_run(args: argparse.Namespace) -> int:
         effort=args.effort,
         model=args.model,
         fast=args.fast,
+        ultrafast=args.ultrafast,
         with_mcp=args.with_mcp,
         permission_mode=args.permission_mode,
         approval_policy=args.approval_policy,
@@ -4007,6 +4587,7 @@ def _handle_run(args: argparse.Namespace) -> int:
         else contextlib.nullcontext()
     )
     with lock_cm:
+        pre_dirty = collect_dirty_files(req.cwd)
         summary = _execute_worker(
             adapter=adapter,
             cmd=cmd,
@@ -4017,13 +4598,22 @@ def _handle_run(args: argparse.Namespace) -> int:
             output_last_message=req.output_last_message,
             base_sha=args.base,
             full_output=args.full_output,
+            timeout=args.timeout,
+            idle_timeout=idle_timeout,
+            pre_existing_dirty_files=pre_dirty,
         )
     _emit_json(_serialize_audit_summary(summary, full_output=args.full_output))
+    if summary.exit_code == EXIT_IDLE_TIMEOUT:
+        return EXIT_IDLE_TIMEOUT
     return EXIT_OK if summary.exit_code == 0 else EXIT_ERROR
 
 
 def _handle_resume(args: argparse.Namespace) -> int:
     adapter = get_adapter(args.worker)
+    if args.fast and args.ultrafast:
+        raise ValidationError("--fast and --ultrafast are mutually exclusive.")
+    _validate_positive_timeout(args.timeout, "--timeout")
+    idle_timeout = _validate_positive_timeout(args.idle_timeout, "--idle-timeout")
     cwd = Path(args.cwd)
     if not cwd.is_dir():
         raise ValidationError(f"Working directory does not exist: {cwd}")
@@ -4041,6 +4631,7 @@ def _handle_resume(args: argparse.Namespace) -> int:
         effort=args.effort,
         model=args.model,
         fast=args.fast,
+        ultrafast=args.ultrafast,
         with_mcp=args.with_mcp,
         permission_mode=args.permission_mode,
         approval_policy=args.approval_policy,
@@ -4063,6 +4654,7 @@ def _handle_resume(args: argparse.Namespace) -> int:
         else contextlib.nullcontext()
     )
     with lock_cm:
+        pre_dirty = collect_dirty_files(req.cwd)
         summary = _execute_worker(
             adapter=adapter,
             cmd=cmd,
@@ -4073,8 +4665,13 @@ def _handle_resume(args: argparse.Namespace) -> int:
             output_last_message=req.output_last_message,
             base_sha=args.base,
             full_output=args.full_output,
+            timeout=args.timeout,
+            idle_timeout=idle_timeout,
+            pre_existing_dirty_files=pre_dirty,
         )
     _emit_json(_serialize_audit_summary(summary, full_output=args.full_output))
+    if summary.exit_code == EXIT_IDLE_TIMEOUT:
+        return EXIT_IDLE_TIMEOUT
     return EXIT_OK if summary.exit_code == 0 else EXIT_ERROR
 
 
@@ -4272,8 +4869,9 @@ def _handle_attach(args: argparse.Namespace) -> int:
         raise ValidationError(
             "Live TUI attach is only supported for --worker codex (Layer A app-server daemon)."
         )
-    if args.timeout <= 0:
-        raise ValidationError("--timeout must be greater than 0.")
+    _validate_positive_timeout(args.timeout, "--timeout")
+    idle_timeout = _validate_positive_timeout(args.idle_timeout, "--idle-timeout")
+    service_tier = _resolve_requested_service_tier(args.fast, args.ultrafast)
     if args.cwd is None and not args.session:
         raise ValidationError("Provide --cwd <dir> or --session <thread_id>.")
     if args.session is not None and not args.session.strip():
@@ -4291,6 +4889,7 @@ def _handle_attach(args: argparse.Namespace) -> int:
         target_cwd = raw_cwd.resolve()
 
     effort = _validate_codex_effort(args.effort) if args.effort is not None else None
+    normalized_model = _normalize_codex_model(args.model)
     schema_path, schema_dict = _load_optional_schema_dict(args.schema)
     out_msg = Path(args.output_last_message).resolve() if args.output_last_message else None
     images = _resolve_image_paths(args.image)
@@ -4306,12 +4905,15 @@ def _handle_attach(args: argparse.Namespace) -> int:
         select_latest=args.latest,
         create=args.create,
         effort=effort,
-        model=args.model,
+        model=normalized_model,
         fast=args.fast,
+        ultrafast=args.ultrafast,
+        service_tier=service_tier,
         schema_path=schema_path,
         output_last_message=out_msg,
         images=images,
         timeout=args.timeout,
+        idle_timeout=idle_timeout,
         wait_for_approval=args.wait_for_approval,
         remote=args.remote,
         remote_auth_token_env=args.remote_auth_token_env,
@@ -4419,14 +5021,23 @@ def _handle_attach(args: argparse.Namespace) -> int:
             else contextlib.nullcontext()
         )
         with lock_cm:
+            pre_dirty = collect_dirty_files(effective_cwd if effective_cwd.exists() else None)
             if created_thread:
                 assert req.cwd is not None
+                project_id = _resolve_or_create_daemon_project_id(
+                    rpc=rpc,
+                    cwd=req.cwd,
+                    deadline=min(deadline, time.monotonic() + DEFAULT_DISCOVERY_TIMEOUT),
+                )
                 start_params = _build_thread_start_params(
                     cwd=req.cwd,
                     mode=req.mode,
                     model=req.model,
                     effort=req.effort,
                     fast=req.fast,
+                    ultrafast=req.ultrafast,
+                    service_tier=req.service_tier,
+                    project_id=project_id,
                     with_mcp=True,
                     approval_policy=None if req.wait_for_approval else "never",
                 )
@@ -4465,6 +5076,7 @@ def _handle_attach(args: argparse.Namespace) -> int:
         log_path=log_path,
         base_sha=args.base,
         full_output=args.full_output,
+        pre_existing_dirty_files=pre_dirty,
     )
     _emit_json(_serialize_audit_summary(summary, full_output=args.full_output))
     return exit_code
@@ -4537,6 +5149,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wt_remove.add_argument("--worktree", required=True)
     p_wt_remove.add_argument("--force", action="store_true")
     p_wt_remove.add_argument("--delete-branch", action="store_true")
+    p_wt_remove.add_argument("--archive-tag", nargs="?", const="auto", default=None)
     p_wt_remove.set_defaults(handler=_handle_worktree_remove)
 
     p_run = subparsers.add_parser("run", help="Launch a new headless worker session.")
@@ -4549,13 +5162,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--effort")
     p_run.add_argument("--model")
     p_run.add_argument("--fast", action="store_true")
+    p_run.add_argument("--ultrafast", action="store_true")
     p_run.add_argument("--with-mcp", action="store_true")
     p_run.add_argument("--daemon", action="store_true")
     p_run.add_argument("--no-auto-daemon", action="store_true")
     p_run.add_argument("--keep-loaded", action="store_true")
+    p_run.add_argument("--archive", action="store_true")
     p_run.add_argument("--remote")
     p_run.add_argument("--remote-auth-token-env")
     p_run.add_argument("--timeout", type=float, default=DEFAULT_ATTACH_TIMEOUT)
+    p_run.add_argument("--idle-timeout", type=float, default=None)
     p_run.add_argument("--permission-mode")
     p_run.add_argument("--approval-policy")
     p_run.add_argument("--allow-danger", action="store_true")
@@ -4579,7 +5195,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--effort")
     p_res.add_argument("--model")
     p_res.add_argument("--fast", action="store_true")
+    p_res.add_argument("--ultrafast", action="store_true")
     p_res.add_argument("--with-mcp", action="store_true")
+    p_res.add_argument("--timeout", type=float, default=DEFAULT_ATTACH_TIMEOUT)
+    p_res.add_argument("--idle-timeout", type=float, default=None)
     p_res.add_argument("--permission-mode")
     p_res.add_argument("--approval-policy")
     p_res.add_argument("--allow-danger", action="store_true")
@@ -4647,12 +5266,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_att.add_argument("--effort")
     p_att.add_argument("--model")
     p_att.add_argument("--fast", action="store_true")
+    p_att.add_argument("--ultrafast", action="store_true")
     p_att.add_argument("--schema")
     p_att.add_argument("--output-last-message")
     p_att.add_argument("--image", action="append")
     p_att.add_argument("--log-dir")
     p_att.add_argument("--base")
     p_att.add_argument("--timeout", type=float, default=DEFAULT_ATTACH_TIMEOUT)
+    p_att.add_argument("--idle-timeout", type=float, default=None)
     p_att.add_argument("--wait-for-approval", action="store_true")
     p_att.add_argument("--remote")
     p_att.add_argument("--remote-auth-token-env")
