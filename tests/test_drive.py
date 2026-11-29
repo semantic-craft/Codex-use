@@ -143,7 +143,7 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertNotIn("mcp_servers={}", with_mcp_cmd)
 
     def test_rejects_ultra_and_unknown_effort_before_spawn(self) -> None:
-        for forbidden_val in ("ultra", "ultrafast", "ULTRAFAST", "turbo"):
+        for forbidden_val in ("ultra", "ultrafast", "ULTRAFAST", "turbo", "u", "ul", "ult"):
             with self.assertRaises(drive.ValidationError):
                 self.adapter.build_run_cmd(
                     drive.RunRequest(
@@ -160,10 +160,11 @@ class CodexAdapterTests(unittest.TestCase):
                         effort=forbidden_val,
                     )
                 )
-        for bad_tier in ("ultra", "ultrafast"):
+        for bad_tier in ("ultra", "ULTRA", "turbo"):
             with self.assertRaises(drive.ValidationError):
                 drive._validate_codex_service_tier(bad_tier)
         self.assertEqual(drive._validate_codex_service_tier("priority"), "priority")
+        self.assertEqual(drive._validate_codex_service_tier("ultrafast"), "ultrafast")
 
         with tempfile.TemporaryDirectory() as td:
             for bad_effort in ("ultra", "ultrafast"):
@@ -1552,6 +1553,8 @@ class _MockAppServer:
         empty_rollout_counts: dict[str, int] | None = None,
         hard_resume_error_threads: dict[str, str] | None = None,
         replay_on_resume: list[dict] | None = None,
+        projects: list[dict] | None = None,
+        unsupported_project_rpc: bool = False,
     ) -> None:
         self.threads = {t["id"]: dict(t) for t in threads}
         self.on_dispatch = on_dispatch
@@ -1561,6 +1564,9 @@ class _MockAppServer:
         self.empty_rollout_counts = dict(empty_rollout_counts or {})
         self.hard_resume_error_threads = dict(hard_resume_error_threads or {})
         self.replay_on_resume = list(replay_on_resume or ())
+        self.projects: list[dict] = [dict(p) for p in (projects or ())]
+        self.unsupported_project_rpc = unsupported_project_rpc
+        self.created_projects: list[dict] = []
         self.received_messages: list[dict] = []
         self.handshake_headers: list[dict[str, str]] = []
         self.pong_payloads: list[bytes] = []
@@ -1626,6 +1632,47 @@ class _MockAppServer:
                     )
                 elif method == "initialized":
                     continue
+                elif method == "project/list":
+                    if self.unsupported_project_rpc:
+                        ws.send_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {"code": -32601, "message": "Method not found: project/list"},
+                            }
+                        )
+                    else:
+                        ws.send_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {"projects": list(self.projects)},
+                            }
+                        )
+                elif method == "project/create":
+                    if self.unsupported_project_rpc:
+                        ws.send_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {"code": -32601, "message": "Method not found: project/create"},
+                            }
+                        )
+                    else:
+                        self.created_projects.append(dict(params))
+                        proj_obj = {
+                            "id": f"proj-{len(self.projects) + 1:04d}",
+                            "name": params.get("name") or "",
+                            "roots": [{"path": params.get("rootPath")}],
+                        }
+                        self.projects.append(proj_obj)
+                        ws.send_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {"project": proj_obj},
+                            }
+                        )
                 elif method == "thread/loaded/list":
                     ws.send_json(
                         {
@@ -1766,6 +1813,14 @@ class _MockAppServer:
                     self.no_rollout_thread_ids.discard(tid)
                     if self.on_dispatch is not None:
                         self.on_dispatch(ws, method, req_id, params, self)
+                elif req_id is not None:
+                    ws.send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32601, "message": f"Method not found: {method}"},
+                        }
+                    )
             self.pong_payloads.extend(ws.pong_payloads)
         except (EOFError, OSError):
             self.pong_payloads.extend(ws.pong_payloads)
@@ -3443,13 +3498,38 @@ class TuiAttachTests(unittest.TestCase):
                 self.assertEqual(daemon_tid, "019d-started-0002")
                 self.assertTrue(daemon_summary["receipt_valid"])
                 self.assertIn(daemon_tid, srv.unsubscribed_threads)
-                self.assertIn(daemon_tid, srv.archived_threads)
-                self.assertNotIn(daemon_tid, srv.threads)
+                self.assertNotIn(daemon_tid, srv.archived_threads)
+                self.assertIn(daemon_tid, srv.threads)
+                self.assertEqual(srv.started_thread_params[1]["projectId"], "proj-0001")
                 self.assertEqual(
                     srv.started_thread_params[1]["config"],
                     {"model_reasoning_effort": "xhigh", "mcp_servers": {}},
                 )
                 self.assertEqual(srv.started_thread_params[1]["serviceTier"], "priority")
+
+                archived_run = _run_drive(
+                    [
+                        "run",
+                        "--worker",
+                        "codex",
+                        "--daemon",
+                        "--archive",
+                        "--ultrafast",
+                        "--mode",
+                        "scout",
+                        "--cwd",
+                        str(repo),
+                        "--prompt",
+                        "Explicitly archived scout.",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(archived_run.returncode, drive.EXIT_OK)
+                archived_tid = json.loads(archived_run.stdout)["session_id"]
+                self.assertIn(archived_tid, srv.unsubscribed_threads)
+                self.assertIn(archived_tid, srv.archived_threads)
+                self.assertNotIn(archived_tid, srv.threads)
+                self.assertEqual(srv.started_thread_params[2]["serviceTier"], "ultrafast")
 
                 keep_loaded_run = _run_drive(
                     [
@@ -3474,16 +3554,16 @@ class TuiAttachTests(unittest.TestCase):
                 self.assertNotIn(kept_tid, srv.archived_threads)
                 self.assertIn(kept_tid, srv.threads)
                 self.assertEqual(
-                    srv.started_thread_params[2]["config"],
+                    srv.started_thread_params[3]["config"],
                     {"model_reasoning_effort": "medium"},
                 )
-                self.assertEqual(srv.started_thread_params[2]["sandbox"], "read-only")
+                self.assertEqual(srv.started_thread_params[3]["sandbox"], "read-only")
                 self.assertEqual(dispatched_inputs[-1][1]["input"][0]["text"], "Raw scout kept loaded.")
 
                 ensure_ses = _run_drive(["sessions", "--cwd", str(repo), "--ensure-daemon"], env=env)
                 self.assertEqual(ensure_ses.returncode, drive.EXIT_OK)
                 ses_ids = {s["thread_id"] for s in json.loads(ensure_ses.stdout)["sessions"]}
-                self.assertEqual(ses_ids, {created_tid, kept_tid})
+                self.assertEqual(ses_ids, {created_tid, daemon_tid, kept_tid})
             finally:
                 srv.close()
 
@@ -3613,6 +3693,552 @@ class TuiAttachTests(unittest.TestCase):
                     self.assertEqual(read_msgs[0]["params"]["threadId"], "thread-target")
                 finally:
                     client.close()
+            finally:
+                srv.close()
+
+
+class StandaloneDesktopVisibilityAndWatchdogTests(unittest.TestCase):
+    def test_ultrafast_shorthands_mutual_exclusion_and_dsh_rejection(self) -> None:
+        codex = drive.ADAPTERS["codex"]
+        dsh = drive.ADAPTERS["dsh"]
+        cwd = Path("/tmp/demo-repo")
+
+        for raw_sol in ("6.2sol", "62sol", "6.2s", "sol", "6.2SOL"):
+            cmd = codex.build_run_cmd(
+                drive.RunRequest(
+                    worker="codex",
+                    mode="ship",
+                    cwd=cwd,
+                    effort="xh",
+                    model=raw_sol,
+                    ultrafast=True,
+                )
+            )
+            self.assertIn('model_reasoning_effort="xhigh"', cmd)
+            self.assertIn('service_tier="ultrafast"', cmd)
+            self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6.2-sol")
+
+        for raw_astra in ("6.2a", "62a", "6.2astra", "astra", "ASTRA"):
+            rcmd = codex.build_resume_cmd(
+                drive.ResumeRequest(
+                    worker="codex",
+                    session_id="thread-sh",
+                    mode="ship",
+                    cwd=cwd,
+                    effort="l",
+                    model=raw_astra,
+                    ultrafast=True,
+                )
+            )
+            self.assertIn('model_reasoning_effort="low"', rcmd)
+            self.assertIn('service_tier="ultrafast"', rcmd)
+            self.assertEqual(rcmd[rcmd.index("-m") + 1], "gpt-6.2-astra")
+
+        rev_cmd = codex.build_review_cmd(
+            drive.ReviewRequest(worker="codex", cwd=cwd, model="6.2a")
+        )
+        assert rev_cmd is not None
+        self.assertEqual(rev_cmd[rev_cmd.index("-m") + 1], "gpt-6.2-astra")
+
+        passthrough_cmd = codex.build_run_cmd(
+            drive.RunRequest(
+                worker="codex",
+                mode="scout",
+                cwd=cwd,
+                effort="mid",
+                model="gpt-custom-preview",
+            )
+        )
+        self.assertIn('model_reasoning_effort="medium"', passthrough_cmd)
+        self.assertEqual(passthrough_cmd[passthrough_cmd.index("-m") + 1], "gpt-custom-preview")
+
+        for raw_eff, expected in (
+            ("l", "low"),
+            ("lo", "low"),
+            ("low", "low"),
+            ("m", "medium"),
+            ("med", "medium"),
+            ("mid", "medium"),
+            ("md", "medium"),
+            ("h", "high"),
+            ("hi", "high"),
+            ("x", "xhigh"),
+            ("xh", "xhigh"),
+            ("xhi", "xhigh"),
+            ("XH", "xhigh"),
+        ):
+            self.assertEqual(drive._validate_codex_effort(raw_eff), expected)
+
+        with self.assertRaises(drive.ValidationError):
+            codex.build_run_cmd(
+                drive.RunRequest(worker="codex", mode="scout", cwd=cwd, fast=True, ultrafast=True)
+            )
+        with self.assertRaises(drive.ValidationError):
+            dsh.build_run_cmd(
+                drive.RunRequest(worker="dsh", mode="scout", cwd=cwd, ultrafast=True)
+            )
+        with self.assertRaises(drive.ValidationError):
+            dsh.build_resume_cmd(
+                drive.ResumeRequest(
+                    worker="dsh", session_id="s-1", mode="ship", cwd=cwd, ultrafast=True
+                )
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            for bad_cli in (
+                ["run", "--worker", "codex", "--mode", "scout", "--fast", "--ultrafast", "--cwd", td, "--prompt", "x"],
+                ["resume", "--worker", "codex", "--session", "t1", "--fast", "--ultrafast", "--cwd", td, "--prompt", "x"],
+                ["attach", "--cwd", td, "--fast", "--ultrafast", "--prompt", "x"],
+                ["run", "--worker", "dsh", "--mode", "scout", "--ultrafast", "--cwd", td, "--prompt", "x"],
+                ["resume", "--worker", "dsh", "--session", "s1", "--ultrafast", "--cwd", td, "--prompt", "x"],
+                ["run", "--worker", "codex", "--mode", "scout", "--effort", "ult", "--cwd", td, "--prompt", "x"],
+                ["run", "--worker", "codex", "--mode", "scout", "--archive", "--cwd", td, "--prompt", "x"],
+                ["run", "--worker", "codex", "--mode", "scout", "--daemon", "--archive", "--keep-loaded", "--cwd", td, "--prompt", "x"],
+            ):
+                proc = _run_drive(bad_cli)
+                self.assertEqual(proc.returncode, drive.EXIT_INVALID_ARGS, bad_cli)
+                self.assertEqual(json.loads(proc.stdout)["error"], "invalid_arguments")
+
+    def test_daemon_worktree_project_binding_ws_env_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            wt_one = Path(drive.create_worktree(repo, "wt-bind-one")["worktree"])
+            wt_two = Path(drive.create_worktree(repo, "wt-bind-two")["worktree"])
+            codex_home = root / "codex-home"
+            codex_home.mkdir()
+            start_marker = root / "unexpected_autostart.log"
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            fake_codex = fake_bin / "codex"
+            fake_codex.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"open({str(start_marker)!r}, 'a', encoding='utf-8').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR)
+
+            dispatched_turns: list[dict] = []
+
+            def on_dispatch(
+                ws: _MockWsConnection, method: str, req_id: int, params: dict, srv: _MockAppServer
+            ) -> None:
+                dispatched_turns.append(dict(params))
+                tid = params["threadId"]
+                cid = params["clientUserMessageId"]
+                turn_id = f"turn-wt-{len(dispatched_turns)}"
+                ws.send_json(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"turn": {"id": turn_id, "status": "inProgress"}}}
+                )
+                ws.send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": {"threadId": tid, "turn": {"id": turn_id, "status": "inProgress"}},
+                    }
+                )
+                ws.send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": tid,
+                            "turnId": turn_id,
+                            "item": {"id": "u1", "type": "userMessage", "clientId": cid},
+                        },
+                    }
+                )
+                ws.send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": tid,
+                            "turnId": turn_id,
+                            "item": {"id": "m1", "type": "agentMessage", "text": "worktree slice ok"},
+                        },
+                    }
+                )
+                ws.send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}},
+                    }
+                )
+
+            srv = _MockAppServer(threads=[], on_dispatch=on_dispatch, unix_path=None)
+            try:
+                ws_url = f"ws://127.0.0.1:{srv.port}/rpc"
+                git_dir = str(Path(drive.shutil.which("git") or "/usr/bin/git").parent)
+                env = {
+                    "CODEX_HOME": str(codex_home),
+                    "CODEX_APP_SERVER_WS_URL": ws_url,
+                    "PATH": f"{fake_bin}:{git_dir}",
+                }
+
+                run1 = _run_drive(
+                    [
+                        "run",
+                        "--worker",
+                        "codex",
+                        "--daemon",
+                        "--ultrafast",
+                        "--model",
+                        "6.2sol",
+                        "--effort",
+                        "xh",
+                        "--mode",
+                        "ship",
+                        "--cwd",
+                        str(wt_one),
+                        "--prompt",
+                        "Implement slice in wt_one.",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(run1.returncode, drive.EXIT_OK, run1.stdout + run1.stderr)
+                s1 = json.loads(run1.stdout)
+                t1 = s1["session_id"]
+                self.assertEqual(len(srv.created_projects), 1)
+                self.assertEqual(srv.created_projects[0]["rootPath"], str(repo.resolve()))
+                self.assertEqual(srv.created_projects[0]["name"], repo.resolve().name)
+                self.assertTrue(srv.created_projects[0]["idempotencyKey"].startswith("codex-use-project:"))
+                self.assertEqual(srv.started_thread_params[0]["projectId"], "proj-0001")
+                self.assertEqual(srv.started_thread_params[0]["cwd"], str(wt_one.resolve()))
+                self.assertEqual(srv.started_thread_params[0]["model"], "gpt-6.2-sol")
+                self.assertEqual(srv.started_thread_params[0]["serviceTier"], "ultrafast")
+                self.assertEqual(dispatched_turns[0]["serviceTier"], "ultrafast")
+                self.assertEqual(dispatched_turns[0]["effort"], "xhigh")
+                self.assertIn(t1, srv.unsubscribed_threads)
+                self.assertEqual(srv.archived_threads, [])
+                self.assertFalse(start_marker.exists())
+
+                att2 = _run_drive(
+                    [
+                        "attach",
+                        "--cwd",
+                        str(wt_two),
+                        "--create",
+                        "--ultrafast",
+                        "--model",
+                        "6.2a",
+                        "--effort",
+                        "l",
+                        "--mode",
+                        "ship",
+                        "--prompt",
+                        "Create warm thread in wt_two bound to same project.",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(att2.returncode, drive.EXIT_OK, att2.stdout + att2.stderr)
+                self.assertEqual(len(srv.created_projects), 1)
+                self.assertEqual(srv.started_thread_params[1]["projectId"], "proj-0001")
+                self.assertEqual(srv.started_thread_params[1]["model"], "gpt-6.2-astra")
+                self.assertEqual(srv.started_thread_params[1]["serviceTier"], "ultrafast")
+                self.assertEqual(
+                    srv.started_thread_params[1]["config"],
+                    {"model_reasoning_effort": "low"},
+                )
+            finally:
+                srv.close()
+
+            dead_env = {
+                "CODEX_HOME": str(codex_home),
+                "CODEX_APP_SERVER_WS_URL": "ws://127.0.0.1:9/rpc",
+                "PATH": f"{fake_bin}:{git_dir}",
+            }
+            offline_ws = _run_drive(
+                [
+                    "run",
+                    "--worker",
+                    "codex",
+                    "--daemon",
+                    "--mode",
+                    "scout",
+                    "--timeout",
+                    "0.5",
+                    "--cwd",
+                    str(repo),
+                    "--prompt",
+                    "must not autostart local control sock when explicit env WS URL is set",
+                ],
+                env=dead_env,
+            )
+            self.assertEqual(offline_ws.returncode, drive.EXIT_ERROR)
+            self.assertEqual(json.loads(offline_ws.stdout)["error"], "daemon_offline")
+            self.assertFalse(start_marker.exists())
+
+            for bad_env_ws in ("ws://192.168.1.50:4500/rpc", "wss://example.com/rpc", "http://127.0.0.1:4500"):
+                bad_ws_proc = _run_drive(
+                    ["sessions", "--cwd", str(repo)],
+                    env={"CODEX_HOME": str(codex_home), "CODEX_APP_SERVER_WS_URL": bad_env_ws},
+                )
+                self.assertEqual(bad_ws_proc.returncode, drive.EXIT_INVALID_ARGS)
+
+            legacy_srv = _MockAppServer(
+                threads=[],
+                on_dispatch=on_dispatch,
+                unix_path=None,
+                unsupported_project_rpc=True,
+            )
+            try:
+                legacy_run = _run_drive(
+                    [
+                        "run",
+                        "--worker",
+                        "codex",
+                        "--daemon",
+                        "--mode",
+                        "scout",
+                        "--cwd",
+                        str(wt_one),
+                        "--prompt",
+                        "Graceful fallback without project RPC.",
+                    ],
+                    env={
+                        "CODEX_HOME": str(codex_home),
+                        "CODEX_APP_SERVER_WS_URL": f"ws://127.0.0.1:{legacy_srv.port}/rpc",
+                    },
+                )
+                self.assertEqual(legacy_run.returncode, drive.EXIT_OK, legacy_run.stdout + legacy_run.stderr)
+                self.assertNotIn("projectId", legacy_srv.started_thread_params[0])
+            finally:
+                legacy_srv.close()
+
+            drive.remove_worktree(repo, wt_one, delete_branch=True)
+            drive.remove_worktree(repo, wt_two, delete_branch=True)
+
+    def test_git_fsmonitor_hygiene_and_worktree_remove_archive_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            captured_cmds: list[list[str]] = []
+            orig_subproc_run = subprocess.run
+
+            def spy_subproc_run(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and cmd and cmd[0] == "git":
+                    captured_cmds.append(list(cmd))
+                return orig_subproc_run(cmd, *args, **kwargs)
+
+            drive.clear_git_context_cache()
+            with mock.patch.object(drive.subprocess, "run", side_effect=spy_subproc_run):
+                drive.collect_git_diff_files(repo, base=base_sha)
+
+            self.assertTrue(captured_cmds)
+            for git_cmd in captured_cmds:
+                self.assertEqual(git_cmd[:3], ["git", "-c", "core.fsmonitor=false"])
+            diff_cmds = [c for c in captured_cmds if "diff" in c]
+            self.assertEqual(len(diff_cmds), 1)
+            self.assertIn("--no-ext-diff", diff_cmds[0])
+            self.assertIn("--no-textconv", diff_cmds[0])
+
+            created = drive.create_worktree(repo, "slice-archive")
+            wt_path = Path(created["worktree"])
+            (wt_path / "feature.py").write_text("VALUE = 42\n", encoding="utf-8")
+            _git(wt_path, "add", "feature.py")
+            _git(wt_path, "commit", "-m", "feat: add value")
+            wt_head = _git(wt_path, "rev-parse", "HEAD")
+
+            rem_proc = _run_drive(
+                [
+                    "worktree",
+                    "remove",
+                    "--repo",
+                    str(repo),
+                    "--worktree",
+                    str(wt_path),
+                    "--archive-tag",
+                ]
+            )
+            self.assertEqual(rem_proc.returncode, drive.EXIT_OK, rem_proc.stdout + rem_proc.stderr)
+            rem_data = json.loads(rem_proc.stdout)
+            self.assertTrue(rem_data["ok"])
+            self.assertEqual(rem_data["archive_tag"], "archive/slice-archive")
+            self.assertTrue(rem_data["branch_deleted"])
+            self.assertFalse(wt_path.exists())
+            self.assertEqual(_git(repo, "rev-parse", "refs/tags/archive/slice-archive"), wt_head)
+            self.assertEqual(_git(repo, "branch", "--list", "codex-use/slice-archive"), "")
+
+            created_dup = drive.create_worktree(repo, "slice-archive")
+            wt_dup = Path(created_dup["worktree"])
+            dup_proc = _run_drive(
+                [
+                    "worktree",
+                    "remove",
+                    "--repo",
+                    str(repo),
+                    "--worktree",
+                    str(wt_dup),
+                    "--archive-tag",
+                ]
+            )
+            self.assertEqual(dup_proc.returncode, drive.EXIT_ERROR)
+            self.assertTrue(wt_dup.is_dir())
+            self.assertIn("codex-use/slice-archive", _git(repo, "branch", "--list", "codex-use/slice-archive"))
+
+            custom_proc = _run_drive(
+                [
+                    "worktree",
+                    "remove",
+                    "--repo",
+                    str(repo),
+                    "--worktree",
+                    str(wt_dup),
+                    "--archive-tag",
+                    "archive/custom-slice-v2",
+                ]
+            )
+            self.assertEqual(custom_proc.returncode, drive.EXIT_OK, custom_proc.stdout + custom_proc.stderr)
+            custom_data = json.loads(custom_proc.stdout)
+            self.assertEqual(custom_data["archive_tag"], "archive/custom-slice-v2")
+            self.assertFalse(wt_dup.exists())
+            self.assertEqual(_git(repo, "rev-parse", "refs/tags/archive/custom-slice-v2"), created_dup["base_sha"])
+
+    def test_pre_existing_dirty_files_and_idle_timeout_watchdog(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory(dir="/tmp") as sock_td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_codex = fake_bin / "codex"
+            fake_codex.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, subprocess, sys, time\n"
+                "prompt = sys.stdin.read()\n"
+                "print(json.dumps({'type': 'thread.started', 'thread_id': 't-watch'}), flush=True)\n"
+                "if 'HANG_IDLE' in prompt:\n"
+                "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                "    time.sleep(30)\n"
+                "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'clean ok'}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR)
+            env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+            clean_run = _run_drive(
+                ["run", "--worker", "codex", "--mode", "scout", "--cwd", str(repo), "--prompt", "quick ok"],
+                env=env,
+            )
+            self.assertEqual(clean_run.returncode, drive.EXIT_OK, clean_run.stdout + clean_run.stderr)
+            clean_summary = json.loads(clean_run.stdout)
+            self.assertNotIn("pre_existing_dirty_files", clean_summary)
+
+            clean_full = _run_drive(
+                [
+                    "run",
+                    "--worker",
+                    "codex",
+                    "--mode",
+                    "scout",
+                    "--full-output",
+                    "--cwd",
+                    str(repo),
+                    "--prompt",
+                    "quick ok",
+                ],
+                env=env,
+            )
+            self.assertEqual(clean_full.returncode, drive.EXIT_OK)
+            self.assertEqual(json.loads(clean_full.stdout)["pre_existing_dirty_files"], [])
+
+            (repo / "pre_dirty.txt").write_text("untracked before run\n", encoding="utf-8")
+            (repo / "README.md").write_text("# Modified before run\n", encoding="utf-8")
+            dirty_run = _run_drive(
+                ["run", "--worker", "codex", "--mode", "scout", "--cwd", str(repo), "--prompt", "quick ok"],
+                env=env,
+            )
+            self.assertEqual(dirty_run.returncode, drive.EXIT_OK)
+            dirty_summary = json.loads(dirty_run.stdout)
+            self.assertEqual(
+                set(dirty_summary["pre_existing_dirty_files"]),
+                {"README.md", "pre_dirty.txt"},
+            )
+
+            t0 = time.monotonic()
+            hung_sub = _run_drive(
+                [
+                    "run",
+                    "--worker",
+                    "codex",
+                    "--mode",
+                    "scout",
+                    "--idle-timeout",
+                    "0.2",
+                    "--cwd",
+                    str(repo),
+                    "--prompt",
+                    "HANG_IDLE",
+                ],
+                env=env,
+            )
+            elapsed_sub = time.monotonic() - t0
+            self.assertLess(elapsed_sub, 4.0)
+            self.assertEqual(hung_sub.returncode, 124)
+            hung_summary = json.loads(hung_sub.stdout)
+            self.assertEqual(hung_summary["exit_code"], 124)
+            self.assertEqual(hung_summary["session_id"], "t-watch")
+            self.assertTrue(any("Idle timeout exceeded" in e for e in hung_summary["errors"]))
+
+            real_sock = Path(sock_td) / "idle.sock"
+            codex_home = root / "codex-home"
+            (codex_home / "app-server-control").mkdir(parents=True)
+            (codex_home / "app-server-control" / "app-server-control.sock").symlink_to(real_sock)
+
+            def stall_dispatch(
+                ws: _MockWsConnection, method: str, req_id: int, params: dict, srv: _MockAppServer
+            ) -> None:
+                tid = params["threadId"]
+                ws.send_json(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"turn": {"id": "turn-stall", "status": "inProgress"}}}
+                )
+                ws.send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": {"threadId": tid, "turn": {"id": "turn-stall", "status": "inProgress"}},
+                    }
+                )
+
+            srv = _MockAppServer(threads=[], on_dispatch=stall_dispatch, unix_path=real_sock)
+            try:
+                t1 = time.monotonic()
+                hung_daemon = _run_drive(
+                    [
+                        "run",
+                        "--worker",
+                        "codex",
+                        "--daemon",
+                        "--mode",
+                        "scout",
+                        "--idle-timeout",
+                        "0.2",
+                        "--timeout",
+                        "10",
+                        "--cwd",
+                        str(repo),
+                        "--prompt",
+                        "daemon stall",
+                    ],
+                    env={"CODEX_HOME": str(codex_home)},
+                )
+                elapsed_daemon = time.monotonic() - t1
+                self.assertLess(elapsed_daemon, 4.0)
+                self.assertEqual(hung_daemon.returncode, 124)
+                hd_summary = json.loads(hung_daemon.stdout)
+                self.assertEqual(hd_summary["exit_code"], 124)
+                self.assertEqual(hd_summary["status"], "timeout")
+                self.assertEqual(
+                    set(hd_summary["pre_existing_dirty_files"]),
+                    {"README.md", "pre_dirty.txt"},
+                )
+                self.assertTrue(any("Idle timeout exceeded" in e for e in hd_summary["errors"]))
+                self.assertIn(hd_summary["session_id"], srv.unsubscribed_threads)
             finally:
                 srv.close()
 
