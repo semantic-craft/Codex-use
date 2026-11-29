@@ -202,6 +202,23 @@ python3 skills/codex-use/scripts/drive.py worktree remove --repo /path/to/repo -
 python3 -m unittest discover -s tests -v
 ```
 
+## Related Community Projects
+
+If you are exploring different ways to orchestrate local OpenAI Codex from Google Antigravity (or other MCP hosts), these community repositories and writeups offer useful alternative designs and trade-offs:
+
+| Project / Writeup | Approach & Highlights |
+| --- | --- |
+| [lbc9168/antigravity-codex-worker](https://github.com/lbc9168/antigravity-codex-worker) | Pure Antigravity Skill + Shell/PowerShell launcher feeding task specs over `stdin` to `codex exec` in the same workspace, with `git diff` acceptance and a 2-round `resume` cap (zero MCP). |
+| [Lyl101010/antigravity-codex-monitor](https://github.com/Lyl101010/antigravity-codex-monitor) | Native Antigravity MCP App side-pane that streams `codex exec` commands, syntax-highlighted diffs, and token/cache metrics every 0.8s via local fingerprint polling, paired with `--worktree` dispatch scripts. |
+| [19zbhy/antigravity-codex](https://github.com/19zbhy/antigravity-codex) | On-demand `/codex` plugin with an HTTP status sidecar, 1-turn interactive picker cards, `state_5.sqlite` session discovery, Desktop lock prompts (`--quit-app-on-lock` vs `fork`), and `--adversarial` read-only review. |
+| [yoli-mi/agy-codex-bridge](https://github.com/yoli-mi/agy-codex-bridge) | Zero-dependency Node.js stdio MCP server supporting case-insensitive `/codex 6.2sol xh` model/effort shorthands, habit-ranked menus filtered to the latest GPT generation, and plain-language translation. |
+| [Koala973/antigravity-lead-codex](https://github.com/Koala973/antigravity-lead-codex) | Node.js `node:sqlite` MCP App side-pane console (live 5h/weekly quota rings, inline diffs, pixel cat) paired with an optional isolated-worktree Python dispatcher (`dispatch.py`) and scoped Computer Use verification relay. |
+| [Kiraliang954321/antigravity-codex-subagent](https://github.com/Kiraliang954321/antigravity-codex-subagent) | Stateful Node.js MCP plugin over `@openai/codex app-server --stdio` JSON-RPC v2 with persistent `sessionKey` threads, warm worker pools, mid-turn `steer`, `compact`, and a `~/.codex/config.toml` settings UI. |
+| [ballShell/codex-bridge](https://github.com/ballShell/codex-bridge) | Antigravity 2.0 dual-model plugin (`codex_plan` / `codex_run` / `codex_review`) with a 6-state pixel-dragon monitor sidecar, ~80% soft duration prompts + hard process-tree timeouts, idle watchdogs, and dirty-file snapshots. |
+| [JLA97/codex-bridge](https://github.com/JLA97/codex-bridge) | Zero-dependency JSON-RPC 2.0 MCP client connecting directly to local `codex app-server` for lock-free `Codex.app` thread reads, `fork`/`resume`, interactive approval callbacks, and native `review/start`. |
+| [dailg-g/ACB](https://github.com/dailg-g/ACB) | Zero-dependency Node.js MCP plugin running `codex exec` / `resume` in the same workspace with `owned_paths` prefix write locks, concurrency/serial resource caps, and Windows Store `codex.exe` auto-discovery. |
+| [JimmyLiao: Cross-Model Workflow on Google Antigravity](https://memo.jimmyliao.net/p/google-antigravity) | Early architectural writeup combining lightweight global `SKILL.md` entries, non-blocking `invoke_subagent`, `codex exec`, and Antigravity Reactive Wakeup (zero polling) with 5h/weekly quota awareness. |
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
