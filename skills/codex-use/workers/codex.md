@@ -1,14 +1,11 @@
 # Worker Profile: Codex CLI (`--worker codex`)
 
-Load for `--worker codex`.
-
 ## 1. CLI and Daemon Contract (`codex-cli 0.171.0`)
 
-- `exec`: `codex exec -s <read-only|workspace-write> -C <cwd> -c model_reasoning_effort="<effort>" [-c mcp_servers={}] [-c service_tier="<priority|ultrafast|ultra>"] --json [--output-schema <s>] [--image <p>...] -`
-- `exec resume`: `codex exec resume <id> --json [-c model_reasoning_effort="<effort>"] [-c mcp_servers={}] [-c service_tier="<priority|ultrafast|ultra>"] [--image <p>...] -` (subprocess `cwd`, never `-s`/`-C`).
-- **Isolation & watchdogs:** `-c mcp_servers={}` unless `--with-mcp`; subagent preamble unless `--raw-prompt`; snapshots `pre_existing_dirty_files`; `--idle-timeout <sec>` kills stalled turns (`exit 124`); git calls pass `-c core.fsmonitor=false`.
-- `run --daemon`: checks `CODEX_APP_SERVER_WS_URL` (loopback `ws://`/`unix:///`, no auto-start) then `$CODEX_HOME/app-server-control/app-server-control.sock`. Binds worktrees to main repo `projectId` (`project/list` + `project/create`) in Codex Desktop's left sidebar, then calls `thread/unsubscribe` without `thread/archive` (opens in-place without `"fork in another chat"`; `--archive` hides).
-- `sessions` / `attach`: WebSocket (`codex-backend`). `attach --create` binds `projectId` and boots a warm thread on `not_found`. Recovers 0-turn rollouts, never auto-approves (`--wait-for-approval` waits), unsubscribes on exit.
+- `exec`: `codex exec -s <read-only|workspace-write> -C <cwd> -c model_reasoning_effort="<effort>" -c shell_environment_policy.inherit="core" [-c mcp_servers={}] [-c service_tier="<tier>"] --json [--output-schema <s>] [--image <p>...] -`
+- `exec resume`: `codex exec resume <id> --json [-c sandbox_mode="read-only"] [-c model_reasoning_effort="<effort>"] -c shell_environment_policy.inherit="core" [-c mcp_servers={}] [-c service_tier="<tier>"] [--image <p>...] -`
+- **Isolation:** `-c mcp_servers={}` unless `--with-mcp`; preamble unless `--raw-prompt`; snapshots `pre_existing_dirty_files`; `--idle-timeout` exits `124`; git passes `-c core.fsmonitor=false -c core.hooksPath=/dev/null`.
+- `run --daemon` / `attach`: checks `CODEX_APP_SERVER_WS_URL` (loopback `ws://`/`unix:///`) then `$CODEX_HOME/app-server-control/app-server-control.sock`. Binds worktrees to main `projectId`, unsubscribes lock-free (`--archive` hides), recovers 0-turn rollouts, never auto-approves (`--wait-for-approval` waits).
 - `review` & binary: `codex exec review --json [--base <br> | --uncommitted | --commit <sha>] [-]`; checks `PATH` then `~/.codex/packages/standalone/current/bin/codex`.
 
 ## 2. Shorthands, Effort, and Tier

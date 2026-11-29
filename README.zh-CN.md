@@ -183,7 +183,7 @@ python3 skills/codex-use/scripts/drive.py attach \
   --prompt-file /path/to/repo/.codex-use/fix-retry.md
 ```
 
-当同一 `--cwd` 存在多个活跃 TUI 会话且未指定 `--session` 或 `--latest` 时，`attach` 始终安全拒绝（退出码 `2` 并列出候选会话，绝不误建新会话）；同时精准识别 Codex 桌面版或 VS Code 持有的 Layer B 写锁（退出码 `3`），绝不自动代点终端审批（默认立即返回 `status="approval_required"`，显式传入 `--wait-for-approval` 才持续等待），并支持 `--remote ws://host:port` 连接远端服务。
+当同一 `--cwd` 存在多个活跃 TUI 会话且未指定 `--session` 或 `--latest` 时，`attach` 始终安全拒绝（退出码 `2` 并列出候选会话，绝不误建新会话）；同时精准识别 Codex 桌面版或 VS Code 持有的 Layer B 写锁（退出码 `3`），绝不自动代点终端审批（默认立即返回 `status="approval_required"`，显式传入 `--wait-for-approval` 才持续等待），并支持 `--remote wss://host:port` 连接远端服务。
 
 ### 6. 非交互审查、离线审计与缓存安全清理
 

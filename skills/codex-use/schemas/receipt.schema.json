@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["summary", "changed_files", "verification", "assumptions_and_risks", "symbol_changes"],
   "properties": {
-    "summary": { "type": "string" },
+    "summary": { "type": "string", "minLength": 1 },
     "changed_files": { "type": "array", "items": { "type": "string", "minLength": 1 } },
     "verification": {
       "type": "array",

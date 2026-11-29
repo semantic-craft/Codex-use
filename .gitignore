@@ -6,3 +6,7 @@ __pycache__/
 *.jsonl
 .worktrees/
 node_modules/
+.codex-use/
+.env
+.env.*
+.secrets
